@@ -9,10 +9,18 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+tempfile.workspace = true
+"oi-kit-provider-types" = { workspace = true }
+
 [dependencies]
 nils-core = { path = "../nils-core" }
+nils-vfs = { path = "../nils-vfs" }
 "oi-kit-agent" = { workspace = true }
 anyhow.workspace = true
+axum.workspace = true
+uuid.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 thiserror.workspace = true

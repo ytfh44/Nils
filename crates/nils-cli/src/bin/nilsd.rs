@@ -1,4 +1,27 @@
-fn main() -> anyhow::Result<()> {
-    println!("nilsd {} (bootstrap)", nils_cli::VERSION);
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use nils_acp::daemon::{self, DaemonInfo};
+use nils_core::{NilsAgent, NilsConfig};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let config = NilsConfig::load(None)?;
+    let agent = Arc::new(NilsAgent::from_config(&config, None, None)?);
+    let token = std::env::var("NILS_TOKEN").unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(nils_acp::ws::serve_ws(agent, token.clone(), ready_tx));
+    let address = ready_rx.await.context("nilsd failed to bind")?;
+    let info = DaemonInfo {
+        pid: std::process::id(),
+        port: address.port(),
+        token,
+        started_at: chrono::Utc::now().to_rfc3339(),
+    };
+    daemon::write(&info)?;
+    println!("{}", info.url());
+    tokio::signal::ctrl_c().await?;
+    server.abort();
+    daemon::remove();
     Ok(())
 }

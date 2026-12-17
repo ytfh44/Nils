@@ -46,6 +46,7 @@ crossterm = "0.29"
 reqwest = { version = "0.13.2", default-features = false, features = ["rustls", "stream"] }
 percent-encoding = "2"
 base64 = "0.22"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query"] }
 fuser = "0.20"
 libc = "0.2"
 agent-client-protocol = "=2.2.0"

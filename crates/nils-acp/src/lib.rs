@@ -5,12 +5,55 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use nils_core::agent::NilsAgent;
 use oi_kit_agent::events::AgentEvent;
+use oi_kit_agent::machine::SessionLoader;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub mod daemon;
+pub mod ws;
+
+#[derive(Clone, Default)]
+pub struct SessionRegistry {
+    inner: Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+impl SessionRegistry {
+    pub fn insert(&self, session_id: impl Into<String>, token: CancellationToken) {
+        self.inner.lock().unwrap().insert(session_id.into(), token);
+    }
+
+    pub fn cancel(&self, session_id: &str) {
+        if let Some(token) = self.inner.lock().unwrap().get(session_id) {
+            token.cancel();
+        }
+    }
+
+    pub fn remove(&self, session_id: &str) {
+        self.inner.lock().unwrap().remove(session_id);
+    }
+}
+
 pub async fn serve_stdio(agent: Arc<NilsAgent>) -> Result<()> {
+    let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel::<Value>();
+    let reader = tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(&line) {
+                Ok(message) => {
+                    if incoming_tx.send(message).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "invalid ACP JSON"),
+            }
+        }
+    });
+
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
@@ -18,32 +61,29 @@ pub async fn serve_stdio(agent: Arc<NilsAgent>) -> Result<()> {
             let Ok(line) = serde_json::to_string(&message) else {
                 break;
             };
-            if stdout.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-            if stdout.write_all(b"\n").await.is_err() {
-                break;
-            }
-            if stdout.flush().await.is_err() {
+            if stdout.write_all(line.as_bytes()).await.is_err()
+                || stdout.write_all(b"\n").await.is_err()
+                || stdout.flush().await.is_err()
+            {
                 break;
             }
         }
     });
 
-    let sessions: Arc<Mutex<HashMap<String, CancellationToken>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message: Value = match serde_json::from_str(&line) {
-            Ok(message) => message,
-            Err(error) => {
-                tracing::warn!(%error, "invalid ACP JSON");
-                continue;
-            }
-        };
+    let registry = SessionRegistry::default();
+    serve_peer(Arc::clone(&agent), &mut incoming_rx, tx, registry).await?;
+    reader.abort();
+    let _ = writer.await;
+    Ok(())
+}
+
+pub async fn serve_peer(
+    agent: Arc<NilsAgent>,
+    incoming: &mut mpsc::UnboundedReceiver<Value>,
+    tx: mpsc::UnboundedSender<Value>,
+    sessions: SessionRegistry,
+) -> Result<()> {
+    while let Some(message) = incoming.recv().await {
         let id = message.get("id").cloned();
         let method = message
             .get("method")
@@ -77,10 +117,7 @@ pub async fn serve_stdio(agent: Arc<NilsAgent>) -> Result<()> {
                     .unwrap_or(std::env::current_dir()?);
                 match agent.create_session(cwd, None) {
                     Ok(session) => {
-                        sessions
-                            .lock()
-                            .unwrap()
-                            .insert(session.id.clone(), CancellationToken::new());
+                        sessions.insert(session.id.clone(), CancellationToken::new());
                         reply(&tx, id, json!({ "sessionId": session.id }));
                     }
                     Err(error) => error_reply(&tx, id, -32000, error.to_string()),
@@ -90,10 +127,11 @@ pub async fn serve_stdio(agent: Arc<NilsAgent>) -> Result<()> {
                 let session_id = params.get("sessionId").and_then(Value::as_str);
                 match session_id {
                     Some(session_id) => {
-                        sessions
-                            .lock()
-                            .unwrap()
-                            .insert(session_id.to_string(), CancellationToken::new());
+                        if let Err(error) = agent.store().load(session_id).await {
+                            error_reply(&tx, id, -32000, error.to_string());
+                            continue;
+                        }
+                        sessions.insert(session_id.to_string(), CancellationToken::new());
                         reply(&tx, id, json!({ "sessionId": session_id }));
                     }
                     None => error_reply(&tx, id, -32602, "missing sessionId".to_string()),
@@ -107,13 +145,10 @@ pub async fn serve_stdio(agent: Arc<NilsAgent>) -> Result<()> {
                     .to_string();
                 let text = prompt_text(&params);
                 let token = CancellationToken::new();
-                sessions
-                    .lock()
-                    .unwrap()
-                    .insert(session_id.clone(), token.clone());
+                sessions.insert(session_id.clone(), token.clone());
                 let tx = tx.clone();
                 let agent = Arc::clone(&agent);
-                let sessions = Arc::clone(&sessions);
+                let registry = sessions.clone();
                 tokio::spawn(async move {
                     let result = agent.prompt(&session_id, &text, token).await;
                     match result {
@@ -127,22 +162,49 @@ pub async fn serve_stdio(agent: Arc<NilsAgent>) -> Result<()> {
                         }
                         Err(error) => error_reply(&tx, id, -32000, error.to_string()),
                     }
-                    sessions.lock().unwrap().remove(&session_id);
+                    registry.remove(&session_id);
                 });
             }
             "session/cancel" => {
-                if let Some(session_id) = params.get("sessionId").and_then(Value::as_str)
-                    && let Some(token) = sessions.lock().unwrap().get(session_id)
-                {
-                    token.cancel();
+                if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
+                    sessions.cancel(session_id);
+                }
+            }
+            "nils/ns/list" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match agent.store().load(session_id).await {
+                    Ok(session) => {
+                        let mounts = session
+                            .mounts
+                            .list()
+                            .into_iter()
+                            .map(|mount| {
+                                json!({
+                                    "point": mount.point,
+                                    "scheme": mount.scheme,
+                                    "policy": if mount.policy == nils_vfs::Policy::ReadOnly { "ro" } else { "rw" }
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        reply(
+                            &tx,
+                            id,
+                            json!({
+                                "mounts": mounts,
+                                "generation": session.mounts.generation()
+                            }),
+                        );
+                    }
+                    Err(error) => error_reply(&tx, id, -32000, error.to_string()),
                 }
             }
             "" => {}
             other => error_reply(&tx, id, -32601, format!("unsupported method {other}")),
         }
     }
-    drop(tx);
-    let _ = writer.await;
     Ok(())
 }
 

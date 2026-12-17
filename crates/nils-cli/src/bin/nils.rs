@@ -54,7 +54,10 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        None => println!("nils {} (bootstrap; TUI not wired yet)", nils_cli::VERSION),
+        None => {
+            let info = nils_acp::daemon::ensure()?;
+            println!("nils daemon: {}", info.url());
+        }
         Some(Command::Run {
             prompt,
             provider,
@@ -68,7 +71,23 @@ async fn main() -> Result<()> {
             let agent = NilsAgent::from_config(&config, None, None)?;
             nils_acp::serve_stdio(Arc::new(agent)).await?;
         }
-        Some(Command::Daemon { action }) => println!("nils daemon {action} is not wired yet"),
+        Some(Command::Daemon { action }) => match action.as_str() {
+            "start" => {
+                let info = nils_acp::daemon::ensure()?;
+                println!("{}", info.url());
+            }
+            "status" => match nils_acp::daemon::read() {
+                Some(info) if nils_acp::daemon::alive(&info) => {
+                    println!("running pid={} {}", info.pid, info.url());
+                }
+                _ => println!("not running"),
+            },
+            "stop" => {
+                nils_acp::daemon::stop()?;
+                println!("stopped");
+            }
+            other => anyhow::bail!("unknown daemon action {other}"),
+        },
         Some(Command::Sessions { action }) => println!("nils sessions {action} is not wired yet"),
         Some(Command::Config { action }) => println!("nils config {action} is not wired yet"),
         Some(Command::Doctor) => println!("nils doctor is not wired yet"),
