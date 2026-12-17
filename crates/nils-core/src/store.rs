@@ -81,6 +81,17 @@ impl NilsStore {
         &self.root
     }
 
+    pub fn delete(&self, id: &str) -> Result<()> {
+        if id.is_empty() || id.contains('/') || id.contains("..") {
+            anyhow::bail!("invalid session id");
+        }
+        let directory = self.session_dir(id);
+        if directory.exists() {
+            std::fs::remove_dir_all(&directory).with_context(|| format!("delete session {id}"))?;
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
         let directory = self.root.join("sessions");
         if !directory.exists() {

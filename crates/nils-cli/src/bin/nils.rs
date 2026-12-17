@@ -2,9 +2,10 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use nils_core::{ApprovalMode, NilsAgent, NilsConfig};
+use nils_core::config::{config_path, default_config_text, state_dir};
+use nils_core::{ApprovalMode, NilsAgent, NilsConfig, NilsStore};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -41,6 +42,7 @@ enum Command {
     Sessions {
         #[arg(default_value = "list")]
         action: String,
+        id: Option<String>,
     },
     /// Inspect or initialize configuration
     Config {
@@ -93,9 +95,9 @@ async fn main() -> Result<()> {
             }
             other => anyhow::bail!("unknown daemon action {other}"),
         },
-        Some(Command::Sessions { action }) => println!("nils sessions {action} is not wired yet"),
-        Some(Command::Config { action }) => println!("nils config {action} is not wired yet"),
-        Some(Command::Doctor) => println!("nils doctor is not wired yet"),
+        Some(Command::Sessions { action, id }) => sessions(&action, id)?,
+        Some(Command::Config { action }) => config_command(&action)?,
+        Some(Command::Doctor) => doctor()?,
     }
     Ok(())
 }
@@ -131,5 +133,126 @@ async fn run(
     let result = agent.prompt(&session.id, &prompt, cancel).await?;
     println!("{}", result.text);
     eprintln!("session: {}", result.session_id);
+    Ok(())
+}
+fn sessions(action: &str, id: Option<String>) -> Result<()> {
+    let store = NilsStore::new(state_dir());
+    match action {
+        "list" => {
+            let list = store.list()?;
+            if list.is_empty() {
+                println!("no sessions");
+            }
+            for info in list {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    info.id,
+                    info.created_at,
+                    info.title.unwrap_or_default(),
+                    info.workspace.display()
+                );
+            }
+        }
+        "show" => {
+            let id = id.context("nils sessions show requires an id")?;
+            let path = state_dir().join("sessions").join(&id).join("meta.json");
+            println!("{}", std::fs::read_to_string(&path)?);
+        }
+        "delete" => {
+            let id = id.context("nils sessions delete requires an id")?;
+            store.delete(&id)?;
+            println!("deleted {id}");
+        }
+        other => anyhow::bail!("unknown sessions action {other}"),
+    }
+    Ok(())
+}
+
+fn config_command(action: &str) -> Result<()> {
+    let path = config_path();
+    match action {
+        "init" => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if path.exists() {
+                println!("config already exists: {}", path.display());
+            } else {
+                std::fs::write(&path, default_config_text())?;
+                println!("wrote {}", path.display());
+            }
+        }
+        "show" => {
+            if path.exists() {
+                print!("{}", std::fs::read_to_string(&path)?);
+            } else {
+                print!("{}", default_config_text());
+            }
+        }
+        "path" => println!("{}", path.display()),
+        other => anyhow::bail!("unknown config action {other}"),
+    }
+    Ok(())
+}
+
+fn doctor() -> Result<()> {
+    println!("nils doctor");
+    let config = NilsConfig::load(None).ok();
+    println!("config   : {}", config_path().display());
+    println!("state    : {}", state_dir().display());
+    if let Some(config) = &config {
+        println!("provider : {}", config.provider);
+        println!("model    : {}", config.model);
+        let key_env = match config.provider.as_str() {
+            "openai" => Some("OPENAI_API_KEY"),
+            "anthropic" => Some("ANTHROPIC_API_KEY"),
+            _ => None,
+        };
+        if let Some(key_env) = key_env {
+            println!(
+                "key      : {} ({})",
+                key_env,
+                if std::env::var_os(key_env).is_some() {
+                    "set"
+                } else {
+                    "missing"
+                }
+            );
+        }
+    }
+    println!(
+        "fuse     : {}",
+        if std::path::Path::new("/dev/fuse").exists() {
+            "available"
+        } else {
+            "missing (degraded tool-level VFS)"
+        }
+    );
+    println!(
+        "fusermount: {}",
+        if std::process::Command::new("fusermount3")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            "available"
+        } else {
+            "missing"
+        }
+    );
+    println!(
+        "git      : {}",
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_else(|_| "missing".to_string())
+    );
+    match nils_acp::daemon::read() {
+        Some(info) if nils_acp::daemon::alive(&info) => {
+            println!("daemon   : running pid={} {}", info.pid, info.url());
+        }
+        _ => println!("daemon   : not running"),
+    }
     Ok(())
 }
