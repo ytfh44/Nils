@@ -45,6 +45,7 @@ ratatui = "0.30"
 crossterm = "0.29"
 reqwest = { version = "0.13.2", default-features = false, features = ["rustls", "stream"] }
 percent-encoding = "2"
+base64 = "0.22"
 fuser = "0.20"
 libc = "0.2"
 agent-client-protocol = "=2.2.0"

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use nils_vfs::MountTable;
+use nils_vfs::{McpServerConfig, MountTable};
 use oi_kit_agent::machine::{EffectHandler, SessionLoader};
 use oi_kit_agent::operation::{ConversationEffect, Emitter};
 use oi_kit_provider_types::conversation::Conversation;
@@ -50,13 +50,19 @@ struct EventRecord {
 
 pub struct NilsStore {
     root: PathBuf,
+    mcp_servers: Vec<(String, McpServerConfig)>,
     seq: Mutex<HashMap<String, u64>>,
 }
 
 impl NilsStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_mcp(root, Vec::new())
+    }
+
+    pub fn with_mcp(root: impl Into<PathBuf>, mcp_servers: Vec<(String, McpServerConfig)>) -> Self {
         Self {
             root: root.into(),
+            mcp_servers,
             seq: Mutex::new(HashMap::new()),
         }
     }
@@ -103,7 +109,10 @@ impl NilsStore {
         std::fs::write(self.events_path(&id), b"")
             .with_context(|| format!("create events file for {id}"))?;
         self.seq.lock().unwrap().insert(id.clone(), 0);
-        let mounts = Arc::new(MountTable::new(workspace.clone())?);
+        let mounts = Arc::new(MountTable::new_with_mcp(
+            workspace.clone(),
+            self.mcp_servers.clone(),
+        )?);
         let mut session = NilsSession::new(id, workspace, mounts, meta.provider, meta.model, mode);
         session.title = title;
         Ok(session)
@@ -192,7 +201,10 @@ impl SessionLoader<NilsSession> for NilsStore {
             .lock()
             .unwrap()
             .insert(session_id.to_string(), max_seq);
-        let mounts = Arc::new(MountTable::new(meta.workspace.clone())?);
+        let mounts = Arc::new(MountTable::new_with_mcp(
+            meta.workspace.clone(),
+            self.mcp_servers.clone(),
+        )?);
         let mut session = NilsSession::new(
             meta.id,
             meta.workspace,

@@ -19,6 +19,7 @@ pub struct NilsConfig {
     pub model: String,
     pub approval: ApprovalConfig,
     pub providers: HashMap<String, ProviderConfig>,
+    pub mcp: McpConfig,
     pub ui: UiConfig,
 }
 
@@ -29,6 +30,7 @@ impl Default for NilsConfig {
             model: "gpt-6.1-sol".to_string(),
             approval: ApprovalConfig::default(),
             providers: HashMap::new(),
+            mcp: McpConfig::default(),
             ui: UiConfig::default(),
         }
     }
@@ -38,6 +40,12 @@ impl Default for NilsConfig {
 #[serde(default)]
 pub struct ApprovalConfig {
     pub mode: ApprovalMode,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: HashMap<String, nils_vfs::McpServerConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,4 +140,25 @@ pub fn default_config_text() -> &'static str {
         "[providers.anthropic]\n",
         "api_key_env = \"ANTHROPIC_API_KEY\"\n",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mcp_servers() {
+        let config: NilsConfig = toml::from_str(
+            r#"
+provider = "mock"
+model = "mock"
+[mcp.servers.demo]
+command = "demo-server"
+args = ["--stdio"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.mcp.servers["demo"].command, "demo-server");
+        assert_eq!(config.mcp.servers["demo"].args, ["--stdio"]);
+    }
 }

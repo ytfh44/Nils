@@ -1,0 +1,234 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine;
+use oi_kit_agent::action_required_manager::ActionRequiredManager;
+use oi_kit_agent::mcp::client::{
+    ConnectContext, GooseMcpClientCapabilities, McpClient, McpClientTrait,
+};
+use oi_kit_agent::mcp::spawn_stdio;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use rmcp::model::ResourceContents;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::{Entry, EntryKind, Provider, ReadResult, Stat, VfsError, WriteResult};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+pub struct McpProvider {
+    servers: HashMap<String, McpServerConfig>,
+    working_dir: PathBuf,
+    clients: tokio::sync::Mutex<HashMap<String, Arc<McpClient>>>,
+}
+
+impl McpProvider {
+    pub fn new(servers: Vec<(String, McpServerConfig)>, working_dir: PathBuf) -> Self {
+        Self {
+            servers: servers.into_iter().collect(),
+            working_dir,
+            clients: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn client(&self, name: &str) -> Result<Arc<McpClient>, VfsError> {
+        if let Some(client) = self.clients.lock().await.get(name) {
+            return Ok(Arc::clone(client));
+        }
+        let config = self.servers.get(name).ok_or_else(|| VfsError::NotFound {
+            path: format!("mcp/{name}"),
+        })?;
+        let mut command = tokio::process::Command::new(&config.command);
+        command.args(&config.args).envs(&config.env);
+        let context = ConnectContext {
+            timeout: Duration::from_secs(30),
+            client_name: "nils".to_string(),
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            capabilities: GooseMcpClientCapabilities {
+                mcpui: false,
+                host_info: None,
+                elicitation_handler: None,
+                protocol_version: None,
+            },
+            working_dir: self.working_dir.clone(),
+            docker_container: None,
+            action_required: Arc::new(ActionRequiredManager::new()),
+            tools_version: Arc::new(AtomicU64::new(0)),
+            trace_context: None,
+        };
+        let client = spawn_stdio(command, context)
+            .await
+            .map_err(|error| VfsError::Io(error.to_string()))?;
+        let client = Arc::new(client);
+        self.clients
+            .lock()
+            .await
+            .insert(name.to_string(), Arc::clone(&client));
+        Ok(client)
+    }
+
+    fn split(path: &str) -> (&str, Option<&str>) {
+        let path = path.trim_matches('/');
+        match path.split_once('/') {
+            Some((server, rest)) => (server, Some(rest)),
+            None => (path, None),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for McpProvider {
+    fn scheme(&self) -> &'static str {
+        "res"
+    }
+
+    async fn list(&self, path: &str) -> Result<Vec<Entry>, VfsError> {
+        let path = path.trim_matches('/');
+        if path == "mcp" {
+            return Ok(self
+                .servers
+                .keys()
+                .map(|name| Entry {
+                    name: name.clone(),
+                    kind: EntryKind::Directory,
+                })
+                .collect());
+        }
+        let Some(rest) = path.strip_prefix("mcp/") else {
+            return Err(VfsError::NotFound {
+                path: path.to_string(),
+            });
+        };
+        let (server, tail) = Self::split(rest);
+        if tail.is_some() {
+            return Err(VfsError::NotDirectory {
+                path: path.to_string(),
+            });
+        }
+        let client = self.client(server).await?;
+        let listed = client
+            .list_resources("nils", None, CancellationToken::new())
+            .await
+            .map_err(|error| VfsError::Io(error.to_string()))?;
+        Ok(listed
+            .resources
+            .into_iter()
+            .map(|resource| Entry {
+                name: encode_uri(&resource.uri),
+                kind: EntryKind::File,
+            })
+            .collect())
+    }
+
+    async fn read(&self, path: &str) -> Result<ReadResult, VfsError> {
+        let path = path.trim_matches('/');
+        let Some(rest) = path.strip_prefix("mcp/") else {
+            return Err(VfsError::NotFound {
+                path: path.to_string(),
+            });
+        };
+        let (server, tail) = Self::split(rest);
+        let Some(encoded) = tail else {
+            return Err(VfsError::NotDirectory {
+                path: path.to_string(),
+            });
+        };
+        let uri = decode_uri(encoded);
+        let client = self.client(server).await?;
+        let result = client
+            .read_resource("nils", &uri, CancellationToken::new())
+            .await
+            .map_err(|error| VfsError::Io(error.to_string()))?;
+        let mut bytes = Vec::new();
+        let mut mime = "application/octet-stream".to_string();
+        for content in result.contents {
+            match content {
+                ResourceContents::TextResourceContents {
+                    text, mime_type, ..
+                } => {
+                    if let Some(mime_type) = mime_type {
+                        mime = mime_type;
+                    }
+                    bytes.extend_from_slice(text.as_bytes());
+                }
+                ResourceContents::BlobResourceContents {
+                    blob, mime_type, ..
+                } => {
+                    if let Some(mime_type) = mime_type {
+                        mime = mime_type;
+                    }
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(blob)
+                        .map_err(|error| VfsError::Io(error.to_string()))?;
+                    bytes.extend_from_slice(&decoded);
+                }
+                _ => {}
+            }
+        }
+        Ok(ReadResult {
+            bytes,
+            mime,
+            version: None,
+        })
+    }
+
+    async fn write(&self, path: &str, _bytes: &[u8]) -> Result<WriteResult, VfsError> {
+        Err(VfsError::ReadOnly {
+            path: path.to_string(),
+        })
+    }
+
+    async fn stat(&self, path: &str) -> Result<Stat, VfsError> {
+        let path = path.trim_matches('/');
+        if path == "mcp" {
+            return Ok(Stat {
+                kind: EntryKind::Directory,
+                size: 0,
+                version: None,
+            });
+        }
+        let Some(rest) = path.strip_prefix("mcp/") else {
+            return Err(VfsError::NotFound {
+                path: path.to_string(),
+            });
+        };
+        let (server, tail) = Self::split(rest);
+        if tail.is_none() {
+            if self.servers.contains_key(server) {
+                return Ok(Stat {
+                    kind: EntryKind::Directory,
+                    size: 0,
+                    version: None,
+                });
+            }
+            return Err(VfsError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        let read = self.read(path).await?;
+        Ok(Stat {
+            kind: EntryKind::File,
+            size: read.bytes.len() as u64,
+            version: None,
+        })
+    }
+}
+
+fn encode_uri(uri: &str) -> String {
+    utf8_percent_encode(uri, NON_ALPHANUMERIC).to_string()
+}
+
+fn decode_uri(value: &str) -> String {
+    percent_decode_str(value).decode_utf8_lossy().to_string()
+}

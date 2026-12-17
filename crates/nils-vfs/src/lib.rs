@@ -507,11 +507,20 @@ pub struct MountTable {
 
 impl MountTable {
     pub fn new(workspace: impl Into<PathBuf>) -> Result<Self, VfsError> {
+        Self::new_with_mcp(workspace, Vec::new())
+    }
+
+    pub fn new_with_mcp(
+        workspace: impl Into<PathBuf>,
+        servers: Vec<(String, mcp::McpServerConfig)>,
+    ) -> Result<Self, VfsError> {
         let workspace = workspace.into();
-        let local = Arc::new(LocalProvider::new(workspace)?);
+        let local = Arc::new(LocalProvider::new(workspace.clone())?);
         let mem: Arc<dyn Provider> = Arc::new(MemProvider::default());
         let help: Arc<dyn Provider> = Arc::new(HelpProvider::new());
-        let web: Arc<dyn Provider> = Arc::new(web::WebProvider::new()?);
+        let web = Arc::new(web::WebProvider::new()?);
+        let mcp = Arc::new(mcp::McpProvider::new(servers, workspace));
+        let res: Arc<dyn Provider> = Arc::new(res::ResProvider::new(web, mcp));
         Ok(Self {
             mounts: RwLock::new(vec![
                 Mount {
@@ -531,7 +540,7 @@ impl MountTable {
                 },
                 Mount {
                     point: "/res".to_string(),
-                    provider: web,
+                    provider: res,
                     policy: Policy::ReadOnly,
                 },
             ]),
@@ -690,6 +699,9 @@ pub fn is_url(raw: &str) -> bool {
     raw.contains("://")
 }
 
+pub mod mcp;
+pub mod res;
+pub use mcp::McpServerConfig;
 pub mod web;
 
 #[cfg(target_os = "linux")]
@@ -723,6 +735,21 @@ mod tests {
         assert_eq!(read.bytes, b"hello");
         table.write("/mem/note", b"remember").await.unwrap();
         assert_eq!(table.read("/mem/note").await.unwrap().bytes, b"remember");
+    }
+
+    #[tokio::test]
+    async fn res_lists_web_and_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let mut names: Vec<String> = table
+            .list_path("/res")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["mcp", "web"]);
     }
 
     #[tokio::test]

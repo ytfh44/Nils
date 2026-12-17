@@ -58,8 +58,9 @@ impl NilsAgent {
         let name = provider_name.unwrap_or(&config.provider);
         let model = model.unwrap_or(&config.model);
         let (provider, model_config) = build_provider(config, name, model, None)?;
+        let mcp_servers = config.mcp.servers.clone().into_iter().collect();
         Ok(Self::new(
-            Arc::new(NilsStore::new(state_dir())),
+            Arc::new(NilsStore::with_mcp(state_dir(), mcp_servers)),
             provider,
             model_config,
             config.approval.mode,
