@@ -147,6 +147,17 @@ impl App {
                     None => "no session".to_string(),
                 };
             }
+            Some(_) if message.pointer("/result/sessionId").is_some() => {
+                self.session = message
+                    .pointer("/result/sessionId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                self.busy = false;
+                self.status = match &self.session {
+                    Some(session) => format!("session {}", &session[..session.len().min(12)]),
+                    None => "no session".to_string(),
+                };
+            }
             Some(id) if Some(id) == self.diff_request => {
                 self.diff_request = None;
                 if let Some(diff) = message.pointer("/result/diff").and_then(Value::as_str) {
@@ -176,6 +187,24 @@ impl App {
         };
         if text == "/quit" || text == "/exit" {
             self.quit = true;
+            return;
+        }
+        if let Some(id) = text.strip_prefix("/resume ") {
+            let id = id.trim().to_string();
+            let request_id = self.next_id;
+            self.next_id += 1;
+            self.busy = true;
+            self.status = "loading session".to_string();
+            self.send(
+                out,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "session/load",
+                    "params": { "sessionId": id }
+                }),
+            );
+            self.input.clear();
             return;
         }
         if text == "/diff" {
