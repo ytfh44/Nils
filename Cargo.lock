@@ -2037,6 +2037,8 @@ dependencies = [
  "agent-client-protocol-http",
  "agent-client-protocol-schema",
  "anyhow",
+ "async-trait",
+ "futures",
  "nils-core",
  "serde",
  "serde_json",
@@ -2058,6 +2060,7 @@ dependencies = [
  "nils-vfs",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2067,15 +2070,22 @@ name = "nils-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
+ "futures",
+ "globset",
+ "ignore",
  "oi-kit-agent",
  "oi-kit-context-management",
  "oi-kit-provider-types",
  "oi-kit-providers",
+ "regex",
+ "rmcp",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "url",
@@ -2098,11 +2108,14 @@ name = "nils-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "futures",
  "globset",
  "ignore",
  "nils-core",
  "nils-vfs",
  "regex",
+ "rmcp",
  "serde",
  "serde_json",
  "tokio",
@@ -2131,6 +2144,7 @@ name = "nils-vfs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "fuser",
  "libc",
  "oi-kit-agent",

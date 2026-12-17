@@ -1,0 +1,269 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use oi_kit_agent::machine::{EffectHandler, SessionLoader};
+use oi_kit_agent::operation::{ConversationEffect, Emitter};
+use oi_kit_provider_types::conversation::Conversation;
+use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::ApprovalMode;
+use crate::effect::NilsEffect;
+use crate::session::NilsSession;
+
+const SESSION_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionMeta {
+    version: u8,
+    id: String,
+    workspace: PathBuf,
+    provider: String,
+    model: String,
+    created_at: String,
+    title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Event {
+    Message { message: Message },
+    Conversation { conversation: Conversation },
+    Usage { usage: Box<ProviderUsage> },
+    Title { title: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EventRecord {
+    v: u8,
+    seq: u64,
+    ts: String,
+    #[serde(flatten)]
+    event: Event,
+}
+
+pub struct NilsStore {
+    root: PathBuf,
+    seq: Mutex<HashMap<String, u64>>,
+}
+
+impl NilsStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            seq: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn session_dir(&self, id: &str) -> PathBuf {
+        self.root.join("sessions").join(id)
+    }
+
+    fn meta_path(&self, id: &str) -> PathBuf {
+        self.session_dir(id).join("meta.json")
+    }
+
+    fn events_path(&self, id: &str) -> PathBuf {
+        self.session_dir(id).join("events.jsonl")
+    }
+
+    pub fn create(
+        &self,
+        workspace: impl Into<PathBuf>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        mode: ApprovalMode,
+        title: Option<String>,
+    ) -> Result<NilsSession> {
+        let id = Uuid::new_v4().to_string();
+        let dir = self.session_dir(&id);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create session dir {}", dir.display()))?;
+        let meta = SessionMeta {
+            version: SESSION_VERSION,
+            id: id.clone(),
+            workspace: workspace.into(),
+            provider: provider.into(),
+            model: model.into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            title: title.clone(),
+        };
+        write_meta(&self.meta_path(&id), &meta)?;
+        std::fs::write(self.events_path(&id), b"")
+            .with_context(|| format!("create events file for {id}"))?;
+        self.seq.lock().unwrap().insert(id.clone(), 0);
+        Ok(NilsSession {
+            id,
+            workspace: meta.workspace,
+            provider: meta.provider,
+            model: meta.model,
+            mode,
+            title,
+            conversation: Some(Conversation::new_unvalidated(Vec::new())),
+        })
+    }
+
+    pub(crate) fn append_event(&self, id: &str, event: Event) -> Result<u64> {
+        let mut seq = self.seq.lock().unwrap();
+        let next = seq.get(id).copied().unwrap_or(0) + 1;
+        seq.insert(id.to_string(), next);
+        let record = EventRecord {
+            v: SESSION_VERSION,
+            seq: next,
+            ts: chrono::Utc::now().to_rfc3339(),
+            event,
+        };
+        let line = serde_json::to_string(&record)?;
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.events_path(id))
+            .with_context(|| format!("open events for {id}"))?;
+        writeln!(file, "{line}")?;
+        Ok(next)
+    }
+
+    pub fn append_message(&self, id: &str, message: Message) -> Result<u64> {
+        self.append_event(id, Event::Message { message })
+    }
+
+    fn read_events(&self, id: &str) -> Result<Vec<EventRecord>> {
+        let path = self.events_path(id);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("read events {}", path.display()))?;
+        let mut records = Vec::new();
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<EventRecord>(line) {
+                Ok(record) if record.v == SESSION_VERSION => records.push(record),
+                Ok(record) => anyhow::bail!(
+                    "session {id} event version {} is not supported (expected {SESSION_VERSION})",
+                    record.v
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "skipping malformed session event");
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    fn load_meta(&self, id: &str) -> Result<SessionMeta> {
+        let path = self.meta_path(id);
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("read session meta {}", path.display()))?;
+        let meta: SessionMeta = serde_json::from_str(&raw)
+            .with_context(|| format!("parse session meta {}", path.display()))?;
+        Ok(meta)
+    }
+}
+
+#[async_trait]
+impl SessionLoader<NilsSession> for NilsStore {
+    async fn load(&self, session_id: &str) -> Result<NilsSession> {
+        let meta = self.load_meta(session_id)?;
+        let records = self.read_events(session_id)?;
+        let mut messages: Vec<Message> = Vec::new();
+        let mut title = meta.title.clone();
+        for record in &records {
+            match &record.event {
+                Event::Message { message } => messages.push(message.clone()),
+                Event::Conversation { conversation } => {
+                    messages = conversation.messages().clone();
+                }
+                Event::Title { title: next } => title = Some(next.clone()),
+                Event::Usage { .. } => {}
+            }
+        }
+        let max_seq = records.last().map_or(0, |record| record.seq);
+        self.seq
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), max_seq);
+        Ok(NilsSession {
+            id: meta.id,
+            workspace: meta.workspace,
+            provider: meta.provider,
+            model: meta.model,
+            mode: ApprovalMode::Ask,
+            title,
+            conversation: Some(Conversation::new_unvalidated(messages)),
+        })
+    }
+}
+
+#[async_trait]
+impl EffectHandler<NilsSession, NilsEffect> for NilsStore {
+    async fn apply_effects(
+        &self,
+        session: &NilsSession,
+        effects: &mut [NilsEffect],
+        _emit: &Emitter,
+    ) -> Result<()> {
+        for effect in effects.iter_mut() {
+            match effect {
+                NilsEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
+                    self.append_event(
+                        &session.id,
+                        Event::Message {
+                            message: message.clone(),
+                        },
+                    )?;
+                }
+                NilsEffect::Conversation(ConversationEffect::ReplaceConversation(conversation)) => {
+                    self.append_event(
+                        &session.id,
+                        Event::Conversation {
+                            conversation: conversation.clone(),
+                        },
+                    )?;
+                }
+                NilsEffect::Conversation(_) => {}
+                NilsEffect::Usage(usage) => {
+                    self.append_event(
+                        &session.id,
+                        Event::Usage {
+                            usage: Box::new((**usage).clone()),
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_meta(path: &Path, meta: &SessionMeta) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let raw = serde_json::to_string_pretty(meta)?;
+    std::fs::write(&tmp, raw).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename {}", path.display()))?;
+    Ok(())
+}
+
+impl NilsStore {
+    pub fn set_title(&self, id: &str, title: impl Into<String>) -> Result<()> {
+        self.append_event(
+            id,
+            Event::Title {
+                title: title.into(),
+            },
+        )?;
+        Ok(())
+    }
+}

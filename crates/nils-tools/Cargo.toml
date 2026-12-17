@@ -13,6 +13,9 @@ workspace = true
 nils-core = { path = "../nils-core" }
 nils-vfs = { path = "../nils-vfs" }
 anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

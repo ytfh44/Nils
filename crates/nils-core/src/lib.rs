@@ -1,3 +1,19 @@
 //! Nils core: sessions, the oi-kit machine, providers, approvals, and JSONL storage.
 
+pub mod agent;
+pub mod approval;
+pub mod config;
+pub mod effect;
+pub mod machine;
+pub mod prompt;
+pub mod provider;
+pub mod session;
+pub mod store;
+pub mod tools;
+
+pub use agent::{NilsAgent, TurnResult};
+pub use config::{ApprovalMode, NilsConfig};
+pub use session::NilsSession;
+pub use store::NilsStore;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
