@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -55,8 +56,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None => {
-            let info = nils_acp::daemon::ensure()?;
-            println!("nils daemon: {}", info.url());
+            if std::io::stdin().is_terminal() {
+                nils_tui::run().await?;
+            } else {
+                let info = nils_acp::daemon::ensure()?;
+                println!("nils daemon: {}", info.url());
+            }
         }
         Some(Command::Run {
             prompt,

@@ -7,6 +7,7 @@ use anyhow::Result;
 use nils_core::agent::NilsAgent;
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::machine::SessionLoader;
+use oi_kit_provider_types::conversation::message::MessageContent;
 use oi_kit_provider_types::permission::Permission;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -225,6 +226,30 @@ pub async fn serve_peer(
                 Ok(list) => reply(&tx, id, json!({ "sessions": list })),
                 Err(error) => error_reply(&tx, id, -32000, error.to_string()),
             },
+            "nils/diff" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match agent.store().load(session_id).await {
+                    Ok(session) => {
+                        let output = tokio::process::Command::new("git")
+                            .args(["diff", "--no-color"])
+                            .current_dir(&session.workspace)
+                            .output()
+                            .await;
+                        let diff = match output {
+                            Ok(output) if output.status.success() => {
+                                String::from_utf8_lossy(&output.stdout).to_string()
+                            }
+                            Ok(output) => String::from_utf8_lossy(&output.stderr).to_string(),
+                            Err(error) => error.to_string(),
+                        };
+                        reply(&tx, id, json!({ "diff": diff }));
+                    }
+                    Err(error) => error_reply(&tx, id, -32000, error.to_string()),
+                }
+            }
             "nils/config/get" => {
                 let mode = match agent.mode() {
                     nils_core::ApprovalMode::Ask => "ask",
@@ -287,21 +312,51 @@ fn prompt_text(params: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn event_update(session_id: &str, event: &AgentEvent) -> Option<Value> {
+fn event_updates(session_id: &str, event: &AgentEvent) -> Vec<Value> {
     let AgentEvent::Message(message) = event else {
-        return None;
+        return Vec::new();
     };
-    let text = message.user_visible_content().as_concat_text();
-    if text.is_empty() {
-        return None;
-    }
-    Some(json!({
-        "sessionId": session_id,
-        "update": {
-            "sessionUpdate": "agent_message_chunk",
-            "content": { "type": "text", "text": text }
+    let mut updates = Vec::new();
+    for content in &message.content {
+        match content {
+            MessageContent::ToolRequest(request) => {
+                if let Ok(call) = &request.tool_call {
+                    updates.push(json!({
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": request.id,
+                            "title": call.name,
+                            "kind": "other",
+                            "status": "pending"
+                        }
+                    }));
+                }
+            }
+            MessageContent::ToolResponse(response) => {
+                updates.push(json!({
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": response.id,
+                        "status": "completed"
+                    }
+                }));
+            }
+            _ => {}
         }
-    }))
+    }
+    let text = message.user_visible_content().as_concat_text();
+    if !text.is_empty() {
+        updates.push(json!({
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text }
+            }
+        }));
+    }
+    updates
 }
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -318,7 +373,7 @@ async fn drive_prompt(
     loop {
         let (_, events) = agent.run_pass(session_id, token.clone()).await?;
         for event in &events {
-            if let Some(update) = event_update(session_id, event) {
+            for update in event_updates(session_id, event) {
                 notify(tx, "session/update", update);
             }
         }
