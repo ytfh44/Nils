@@ -232,3 +232,36 @@ fn encode_uri(uri: &str) -> String {
 fn decode_uri(value: &str) -> String {
     percent_decode_str(value).decode_utf8_lossy().to_string()
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MountTable;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn reads_a_resource_from_a_live_mcp_server() {
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mcp_resource_server.py"
+        );
+        if !std::path::Path::new(&fixture).exists() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let config = McpServerConfig {
+            command: "python3".to_string(),
+            args: vec![fixture.to_string()],
+            env: HashMap::new(),
+        };
+        let table =
+            MountTable::new_with_mcp(directory.path(), vec![("demo".to_string(), config)]).unwrap();
+        let servers = table.list_path("/res/mcp").await.unwrap();
+        assert_eq!(servers.len(), 1);
+        let resources = table.list_path("/res/mcp/demo").await.unwrap();
+        assert_eq!(resources.len(), 1);
+        let name = &resources[0].name;
+        let path = format!("/res/mcp/demo/{name}");
+        let read = table.read(&path).await.unwrap();
+        assert_eq!(String::from_utf8(read.bytes).unwrap(), "hello from mcp");
+    }
+}

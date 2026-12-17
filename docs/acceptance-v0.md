@@ -11,7 +11,7 @@ cargo clippy --workspace --all-targets -- -D warnings  PASS
 cargo test --workspace                      PASS
 ```
 
-测试覆盖：VFS 解析/挂载/只读/穿越、FUSE round-trip（有 `/dev/fuse` 时）、web SSRF、MCP 配置解析、AClient WS initialize、ACP permission 映射、TUI TestBackend 渲染。
+测试覆盖：VFS 解析/挂载/只读/穿越、FUSE round-trip（有 `/dev/fuse` 时）、web SSRF、MCP 配置解析、live MCP resource 读取（Python fixture）、ACP WS initialize、ACP permission 映射、TUI TestBackend 渲染。
 
 ## 2. 手工链路
 
@@ -56,7 +56,7 @@ curl http://127.0.0.1:<port>/health   # ok
 | 缺口 | 影响 | 状态 |
 | --- | --- | --- |
 | GitHub Actions workflow 无法推送 | 缺 CI | 阻塞于 OAuth token 的 `workflow` scope；候选文件 `/tmp/nils-ci.yml` |
-| MCP 只做投影，未对真实 server 做 live 测试 | `/res/mcp` 的资源读取未端到端验证 | 功能已实现，验收待补 |
+| MCP live 覆盖 | 已补 Python fixture 集成测试 | `reads_a_resource_from_a_live_mcp_server` 通过 |
 | `/diff` 是文本 git diff | 没有视觉 diff | 可用但非最终形态 |
 | TUI 无 resume/fork/model picker | 仅最小客户端 | 按 v0 范围 |
 | 无沙箱 | `shell` 以用户权限运行 | 按 D4/D14，v1 才引入 |
