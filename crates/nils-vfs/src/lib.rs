@@ -108,6 +108,25 @@ pub trait Provider: Send + Sync {
     async fn read(&self, path: &str) -> Result<ReadResult, VfsError>;
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<WriteResult, VfsError>;
     async fn stat(&self, path: &str) -> Result<Stat, VfsError>;
+
+    async fn mkdir(&self, path: &str) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly {
+            path: path.to_string(),
+        })
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly {
+            path: path.to_string(),
+        })
+    }
+
+    async fn rename(&self, path: &str, to: &str) -> Result<(), VfsError> {
+        let _ = to;
+        Err(VfsError::ReadOnly {
+            path: path.to_string(),
+        })
+    }
 }
 
 pub struct LocalProvider {
@@ -224,6 +243,32 @@ impl Provider for LocalProvider {
             version: None,
         })
     }
+
+    async fn mkdir(&self, path: &str) -> Result<(), VfsError> {
+        let target = self.checked(path)?;
+        tokio::fs::create_dir_all(target).await?;
+        Ok(())
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), VfsError> {
+        let target = self.checked(path)?;
+        if tokio::fs::metadata(&target).await?.is_dir() {
+            tokio::fs::remove_dir_all(target).await?;
+        } else {
+            tokio::fs::remove_file(target).await?;
+        }
+        Ok(())
+    }
+
+    async fn rename(&self, path: &str, to: &str) -> Result<(), VfsError> {
+        let from = self.checked(path)?;
+        let to = self.resolve(to)?;
+        if let Some(parent) = to.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::rename(from, to).await?;
+        Ok(())
+    }
 }
 
 fn mime_for(path: &Path) -> &'static str {
@@ -302,14 +347,70 @@ impl Provider for MemProvider {
     async fn stat(&self, path: &str) -> Result<Stat, VfsError> {
         let key = path.trim_matches('/');
         let data = self.data.read().unwrap();
-        let bytes = data.get(key).ok_or_else(|| VfsError::NotFound {
+        if let Some(bytes) = data.get(key) {
+            return Ok(Stat {
+                kind: EntryKind::File,
+                size: bytes.len() as u64,
+                version: None,
+            });
+        }
+        let prefix = if key.is_empty() {
+            String::new()
+        } else {
+            format!("{key}/")
+        };
+        if data.keys().any(|candidate| candidate.starts_with(&prefix)) {
+            return Ok(Stat {
+                kind: EntryKind::Directory,
+                size: 0,
+                version: None,
+            });
+        }
+        Err(VfsError::NotFound {
             path: path.to_string(),
-        })?;
-        Ok(Stat {
-            kind: EntryKind::File,
-            size: bytes.len() as u64,
-            version: None,
         })
+    }
+
+    async fn mkdir(&self, _path: &str) -> Result<(), VfsError> {
+        Ok(())
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), VfsError> {
+        let key = path.trim_matches('/');
+        let mut data = self.data.write().unwrap();
+        let before = data.len();
+        data.retain(|candidate, _| candidate != key && !candidate.starts_with(&format!("{key}/")));
+        if data.len() == before {
+            return Err(VfsError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn rename(&self, path: &str, to: &str) -> Result<(), VfsError> {
+        let from = path.trim_matches('/');
+        let to = to.trim_matches('/');
+        let mut data = self.data.write().unwrap();
+        let mut moved = Vec::new();
+        for (key, value) in data.iter() {
+            if key == from || key.starts_with(&format!("{from}/")) {
+                moved.push((key.clone(), value.clone()));
+            }
+        }
+        if moved.is_empty() {
+            return Err(VfsError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        for (key, _) in &moved {
+            data.remove(key);
+        }
+        for (key, value) in moved {
+            let suffix = key.strip_prefix(from).unwrap_or("");
+            data.insert(format!("{to}{suffix}"), value);
+        }
+        Ok(())
     }
 }
 
@@ -448,6 +549,22 @@ impl MountTable {
             })
             .collect()
     }
+    pub fn mount_points(&self) -> Vec<String> {
+        self.mounts
+            .read()
+            .unwrap()
+            .iter()
+            .map(|mount| mount.point.clone())
+            .collect()
+    }
+
+    pub fn is_mount_point(&self, path: &str) -> bool {
+        self.mounts
+            .read()
+            .unwrap()
+            .iter()
+            .any(|mount| mount.point == path)
+    }
 
     pub fn add(&self, point: impl Into<String>, provider: Arc<dyn Provider>, policy: Policy) {
         self.mounts.write().unwrap().push(Mount {
@@ -458,7 +575,7 @@ impl MountTable {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn remove(&self, point: &str) -> bool {
+    pub fn remove_mount(&self, point: &str) -> bool {
         let mut mounts = self.mounts.write().unwrap();
         let before = mounts.len();
         mounts.retain(|mount| mount.point != point);
@@ -525,11 +642,53 @@ impl MountTable {
         let (provider, path, _) = self.resolve(raw)?;
         provider.stat(&path).await
     }
+
+    pub async fn mkdir(&self, raw: &str) -> Result<(), VfsError> {
+        let (provider, path, policy) = self.resolve(raw)?;
+        if policy == Policy::ReadOnly {
+            return Err(VfsError::ReadOnly {
+                path: raw.to_string(),
+            });
+        }
+        provider.mkdir(&path).await
+    }
+
+    pub async fn remove(&self, raw: &str) -> Result<(), VfsError> {
+        let (provider, path, policy) = self.resolve(raw)?;
+        if policy == Policy::ReadOnly {
+            return Err(VfsError::ReadOnly {
+                path: raw.to_string(),
+            });
+        }
+        provider.remove(&path).await
+    }
+
+    pub async fn rename(&self, from: &str, to: &str) -> Result<(), VfsError> {
+        let (provider, from_path, policy) = self.resolve(from)?;
+        let (to_provider, to_path, to_policy) = self.resolve(to)?;
+        if policy == Policy::ReadOnly || to_policy == Policy::ReadOnly {
+            return Err(VfsError::ReadOnly {
+                path: from.to_string(),
+            });
+        }
+        if !Arc::ptr_eq(&provider, &to_provider) {
+            return Err(VfsError::Io(
+                "cross-mount rename is not supported".to_string(),
+            ));
+        }
+        provider.rename(&from_path, &to_path).await
+    }
 }
 
 pub fn is_url(raw: &str) -> bool {
     raw.contains("://")
 }
+
+#[cfg(target_os = "linux")]
+pub mod fuse;
+
+#[cfg(target_os = "linux")]
+pub use fuse::FuseMount;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,605 @@
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use fuser::{
+    BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
+    Generation, INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, SessionACL, WriteFlags,
+};
+use tokio::runtime::Handle;
+
+use crate::{EntryKind, MountTable, Stat, VfsError};
+
+const TTL: Duration = Duration::from_secs(0);
+const ROOT_INO: u64 = 1;
+
+struct Buffer {
+    path: String,
+    data: Vec<u8>,
+}
+
+struct State {
+    paths: HashMap<u64, String>,
+    inos: HashMap<String, u64>,
+    next_ino: u64,
+    buffers: HashMap<u64, Buffer>,
+    next_fh: u64,
+}
+
+impl State {
+    fn new() -> Self {
+        let mut paths = HashMap::new();
+        paths.insert(ROOT_INO, "/".to_string());
+        let mut inos = HashMap::new();
+        inos.insert("/".to_string(), ROOT_INO);
+        Self {
+            paths,
+            inos,
+            next_ino: ROOT_INO + 1,
+            buffers: HashMap::new(),
+            next_fh: 1,
+        }
+    }
+
+    fn path(&self, ino: u64) -> Option<String> {
+        self.paths.get(&ino).cloned()
+    }
+
+    fn ino(&mut self, path: &str) -> u64 {
+        if let Some(ino) = self.inos.get(path) {
+            return *ino;
+        }
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        self.paths.insert(ino, path.to_string());
+        self.inos.insert(path.to_string(), ino);
+        ino
+    }
+
+    fn buffered_size(&self, path: &str) -> Option<usize> {
+        self.buffers
+            .values()
+            .find(|buffer| buffer.path == path)
+            .map(|buffer| buffer.data.len())
+    }
+
+    fn buffer(&mut self, path: &str, data: Vec<u8>) -> u64 {
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.buffers.insert(
+            fh,
+            Buffer {
+                path: path.to_string(),
+                data,
+            },
+        );
+        fh
+    }
+}
+
+pub struct NilsFs {
+    table: Arc<MountTable>,
+    runtime: Handle,
+    state: Mutex<State>,
+}
+
+impl NilsFs {
+    fn new(table: Arc<MountTable>, runtime: Handle) -> Self {
+        Self {
+            table,
+            runtime,
+            state: Mutex::new(State::new()),
+        }
+    }
+
+    fn path(&self, ino: u64) -> Option<String> {
+        self.state.lock().unwrap().path(ino)
+    }
+
+    fn ino(&self, path: &str) -> u64 {
+        self.state.lock().unwrap().ino(path)
+    }
+
+    fn join(parent: &str, name: &str) -> String {
+        if parent == "/" {
+            format!("/{name}")
+        } else {
+            format!("{parent}/{name}")
+        }
+    }
+
+    async fn stat_path(&self, path: &str) -> Result<Stat, VfsError> {
+        if let Some(size) = self.state.lock().unwrap().buffered_size(path) {
+            return Ok(Stat {
+                kind: EntryKind::File,
+                size: size as u64,
+                version: None,
+            });
+        }
+        if path == "/" || self.table.is_mount_point(path) {
+            return Ok(Stat {
+                kind: EntryKind::Directory,
+                size: 0,
+                version: None,
+            });
+        }
+        self.table.stat(path).await
+    }
+
+    fn attr(&self, req: &Request, ino: u64, stat: &Stat, path: &str) -> FileAttr {
+        let directory = stat.kind == EntryKind::Directory;
+        let read_only = path.starts_with("/help") || path.starts_with("/res");
+        let perm = if directory {
+            0o755
+        } else if read_only {
+            0o444
+        } else {
+            0o644
+        };
+        let now = SystemTime::now();
+        FileAttr {
+            ino: INodeNo(ino),
+            size: stat.size,
+            blocks: stat.size.div_ceil(512),
+            atime: now,
+            mtime: now,
+            ctime: now,
+            crtime: now,
+            kind: if directory {
+                FileType::Directory
+            } else {
+                FileType::RegularFile
+            },
+            perm,
+            nlink: 1,
+            uid: req.uid().unwrap_or(0),
+            gid: req.gid().unwrap_or(0),
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+}
+
+impl Filesystem for NilsFs {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let Some(parent_path) = self.path(parent.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let name = name.to_string_lossy();
+        if name == "." {
+            let ino = parent.0;
+            let stat = Stat {
+                kind: EntryKind::Directory,
+                size: 0,
+                version: None,
+            };
+            reply.entry(
+                &TTL,
+                &self.attr(req, ino, &stat, &parent_path),
+                Generation(0),
+            );
+            return;
+        }
+        let child = Self::join(&parent_path, &name);
+        let result = self.runtime.block_on(self.stat_path(&child));
+        match result {
+            Ok(stat) => {
+                let ino = self.ino(&child);
+                reply.entry(&TTL, &self.attr(req, ino, &stat, &child), Generation(0));
+            }
+            Err(_) => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let Some(path) = self.path(ino.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        match self.runtime.block_on(self.stat_path(&path)) {
+            Ok(stat) => reply.attr(&TTL, &self.attr(req, ino.0, &stat, &path)),
+            Err(_) => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn readdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let Some(path) = self.path(ino.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let mut entries: Vec<(String, EntryKind)> = vec![
+            (".".to_string(), EntryKind::Directory),
+            ("..".to_string(), EntryKind::Directory),
+        ];
+        if path == "/" {
+            for point in self.table.mount_points() {
+                entries.push((
+                    point.trim_start_matches('/').to_string(),
+                    EntryKind::Directory,
+                ));
+            }
+        } else {
+            match self.runtime.block_on(self.table.list_path(&path)) {
+                Ok(listed) => {
+                    entries.extend(listed.into_iter().map(|entry| (entry.name, entry.kind)))
+                }
+                Err(_) => {
+                    reply.error(Errno::EIO);
+                    return;
+                }
+            }
+        }
+        for (index, (name, kind)) in entries.into_iter().enumerate().skip(offset as usize) {
+            let child = if name == "." {
+                path.clone()
+            } else if name == ".." {
+                "/".to_string()
+            } else {
+                Self::join(&path, &name)
+            };
+            let child_ino = self.ino(&child);
+            let file_type = match kind {
+                EntryKind::Directory => FileType::Directory,
+                EntryKind::File => FileType::RegularFile,
+            };
+            if reply.add(INodeNo(child_ino), (index + 1) as u64, file_type, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn open(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _flags: OpenFlags,
+        _kill: bool,
+        reply: ReplyOpen,
+    ) {
+        reply.opened(FileHandle(0), FopenFlags::empty());
+    }
+
+    fn read(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        if let Some(buffer) = self.state.lock().unwrap().buffers.get(&fh.0) {
+            let start = offset as usize;
+            if start >= buffer.data.len() {
+                reply.data(&[]);
+                return;
+            }
+            let end = (start + size as usize).min(buffer.data.len());
+            reply.data(&buffer.data[start..end]);
+            return;
+        }
+        let Some(path) = self.path(ino.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        match self.runtime.block_on(self.table.read(&path)) {
+            Ok(result) => {
+                let start = offset as usize;
+                if start >= result.bytes.len() {
+                    reply.data(&[]);
+                } else {
+                    let end = (start + size as usize).min(result.bytes.len());
+                    reply.data(&result.bytes[start..end]);
+                }
+            }
+            Err(_) => reply.error(Errno::EIO),
+        }
+    }
+
+    fn write(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        if let Some(buffer) = self.state.lock().unwrap().buffers.get_mut(&fh.0) {
+            let start = offset as usize;
+            if buffer.data.len() < start {
+                buffer.data.resize(start, 0);
+            }
+            if buffer.data.len() < start + data.len() {
+                buffer.data.resize(start + data.len(), 0);
+            }
+            buffer.data[start..start + data.len()].copy_from_slice(data);
+            reply.written(data.len() as u32);
+            return;
+        }
+        let Some(path) = self.path(ino.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let mut bytes = self
+            .runtime
+            .block_on(self.table.read(&path))
+            .map(|result| result.bytes)
+            .unwrap_or_default();
+        let start = offset as usize;
+        if bytes.len() < start {
+            bytes.resize(start, 0);
+        }
+        if bytes.len() < start + data.len() {
+            bytes.resize(start + data.len(), 0);
+        }
+        bytes[start..start + data.len()].copy_from_slice(data);
+        match self.runtime.block_on(self.table.write(&path, &bytes)) {
+            Ok(_) => reply.written(data.len() as u32),
+            Err(_) => reply.error(Errno::EIO),
+        }
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let buffer = self.state.lock().unwrap().buffers.remove(&fh.0);
+        if let Some(buffer) = buffer {
+            match self
+                .runtime
+                .block_on(self.table.write(&buffer.path, &buffer.data))
+            {
+                Ok(_) => reply.ok(),
+                Err(_) => reply.error(Errno::EIO),
+            }
+        } else {
+            reply.ok();
+        }
+    }
+
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn create(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _flags: i32,
+        _kill: bool,
+        _owner: fuser::Owner,
+        reply: ReplyCreate,
+    ) {
+        let Some(parent_path) = self.path(parent.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child = Self::join(&parent_path, &name.to_string_lossy());
+        if child.starts_with("/help") || child.starts_with("/res") {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        let fh = self.state.lock().unwrap().buffer(&child, Vec::new());
+        let stat = Stat {
+            kind: EntryKind::File,
+            size: 0,
+            version: None,
+        };
+        let ino = self.ino(&child);
+        let attr = self.attr(req, ino, &stat, &child);
+        reply.created(
+            &TTL,
+            &attr,
+            Generation(0),
+            FileHandle(fh),
+            FopenFlags::empty(),
+        );
+    }
+
+    fn mkdir(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _owner: fuser::Owner,
+        reply: ReplyEntry,
+    ) {
+        let Some(parent_path) = self.path(parent.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child = Self::join(&parent_path, &name.to_string_lossy());
+        match self.runtime.block_on(self.table.mkdir(&child)) {
+            Ok(()) => {
+                let ino = self.ino(&child);
+                let stat = Stat {
+                    kind: EntryKind::Directory,
+                    size: 0,
+                    version: None,
+                };
+                reply.entry(&TTL, &self.attr(req, ino, &stat, &child), Generation(0));
+            }
+            Err(VfsError::ReadOnly { .. }) => reply.error(Errno::EROFS),
+            Err(_) => reply.error(Errno::EIO),
+        }
+    }
+
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.remove_child(parent, name, reply);
+    }
+
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.remove_child(parent, name, reply);
+    }
+
+    fn rename(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        _flags: fuser::RenameFlags,
+        _owner: Option<fuser::Owner>,
+        reply: ReplyEmpty,
+    ) {
+        let Some(from_parent) = self.path(parent.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let Some(to_parent) = self.path(newparent.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let from = Self::join(&from_parent, &name.to_string_lossy());
+        let to = Self::join(&to_parent, &newname.to_string_lossy());
+        match self.runtime.block_on(self.table.rename(&from, &to)) {
+            Ok(()) => reply.ok(),
+            Err(VfsError::ReadOnly { .. }) => reply.error(Errno::EROFS),
+            Err(_) => reply.error(Errno::EIO),
+        }
+    }
+}
+
+impl NilsFs {
+    fn remove_child(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let Some(parent_path) = self.path(parent.0) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child = Self::join(&parent_path, &name.to_string_lossy());
+        match self.runtime.block_on(self.table.remove(&child)) {
+            Ok(()) => reply.ok(),
+            Err(VfsError::ReadOnly { .. }) => reply.error(Errno::EROFS),
+            Err(_) => reply.error(Errno::EIO),
+        }
+    }
+}
+
+pub struct FuseMount {
+    _session: BackgroundSession,
+    mountpoint: PathBuf,
+}
+
+impl FuseMount {
+    pub fn mount(table: Arc<MountTable>, mountpoint: impl AsRef<Path>) -> std::io::Result<Self> {
+        let mountpoint = mountpoint.as_ref().to_path_buf();
+        std::fs::create_dir_all(&mountpoint)?;
+        let runtime = Handle::current();
+        let mut config = Config::default();
+        config.mount_options = vec![
+            MountOption::FSName("nils".to_string()),
+            MountOption::Subtype("nils".to_string()),
+            MountOption::DefaultPermissions,
+        ];
+        config.acl = SessionACL::Owner;
+        config.n_threads = Some(2);
+        config.clone_fd = false;
+        let filesystem = NilsFs::new(table, runtime);
+        let session = fuser::spawn_mount(filesystem, &mountpoint, &config)?;
+        Ok(Self {
+            _session: session,
+            mountpoint,
+        })
+    }
+
+    pub fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MountTable;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fuse_round_trip() {
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("seed.txt"), b"seed").unwrap();
+        let table = Arc::new(MountTable::new(workspace.path()).unwrap());
+        let mountdir = tempfile::tempdir().unwrap();
+        let mountpoint = mountdir.path().join("mnt");
+        let Ok(mount) = FuseMount::mount(table, &mountpoint) else {
+            return;
+        };
+
+        std::fs::write(mountpoint.join("work/new.txt"), b"hello").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mountpoint.join("work/new.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mountpoint.join("work/seed.txt")).unwrap(),
+            "seed"
+        );
+        assert!(
+            std::fs::read_to_string(mountpoint.join("help/README.md"))
+                .unwrap()
+                .contains("Nils")
+        );
+
+        std::fs::create_dir(mountpoint.join("work/dir")).unwrap();
+        std::fs::rename(
+            mountpoint.join("work/new.txt"),
+            mountpoint.join("work/dir/moved.txt"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mountpoint.join("work/dir/moved.txt")).unwrap(),
+            "hello"
+        );
+        std::fs::remove_file(mountpoint.join("work/dir/moved.txt")).unwrap();
+        drop(mount);
+    }
+}
