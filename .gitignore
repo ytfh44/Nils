@@ -1,0 +1,8 @@
+/target
+/bin
+/.hermit
+*.log
+.DS_Store
+/state
+/tmp
+*.swp

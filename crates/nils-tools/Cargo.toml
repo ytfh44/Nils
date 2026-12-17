@@ -1,0 +1,22 @@
+[package]
+name = "nils-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nils-core = { path = "../nils-core" }
+nils-vfs = { path = "../nils-vfs" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ignore.workspace = true
+regex.workspace = true
+globset.workspace = true

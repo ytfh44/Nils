@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/nils-core",
+  "crates/nils-vfs",
+  "crates/nils-tools",
+  "crates/nils-acp",
+  "crates/nils-tui",
+  "crates/nils-cli",
+  "crates/nils-test-support",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "Apache-2.0"
+authors = ["Yesod"]
+repository = "https://github.com/ytfh44/Nils"
+
+[workspace.dependencies]
+anyhow = "1.0.102"
+thiserror = "2.0.18"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "process", "io-util", "fs"] }
+tracing = "0.1.43"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
+clap = { version = "4.1.14", features = ["derive", "env", "wrap_help"] }
+toml = "0.8"
+url = "2.5.4"
+uuid = { version = "1.23", features = ["v4", "serde"] }
+chrono = { version = "0.4.44", features = ["serde"] }
+ignore = "0.4.12"
+regex = "1.12.3"
+globset = "0.4"
+similar = "2"
+unicode-width = "0.2"
+ratatui = "0.30"
+crossterm = "0.29"
+reqwest = { version = "0.13.2", default-features = false, features = ["rustls", "stream"] }
+percent-encoding = "2"
+fuser = "0.20"
+libc = "0.2"
+agent-client-protocol = "=2.2.0"
+agent-client-protocol-http = "=2.2.0"
+agent-client-protocol-schema = "=1.9.1"
+oi-kit-agent = "=0.1.0-alpha.16"
+oi-kit-provider-types = "=0.1.0-alpha.16"
+oi-kit-providers = { version = "=0.1.0-alpha.16", features = ["rustls-tls"] }
+oi-kit-context-management = "=0.1.0-alpha.16"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+
+[profile.dev]
+debug = 1

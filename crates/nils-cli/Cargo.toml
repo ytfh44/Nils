@@ -1,0 +1,30 @@
+[package]
+name = "nils-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "nils"
+path = "src/bin/nils.rs"
+
+[[bin]]
+name = "nilsd"
+path = "src/bin/nilsd.rs"
+
+[dependencies]
+nils-core = { path = "../nils-core" }
+nils-vfs = { path = "../nils-vfs" }
+nils-acp = { path = "../nils-acp" }
+nils-tui = { path = "../nils-tui" }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
