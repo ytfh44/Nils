@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -62,7 +63,11 @@ async fn main() -> Result<()> {
             workspace,
             config,
         }) => run(prompt, provider, model, mode, workspace, config).await?,
-        Some(Command::Acp) => println!("nils acp is not wired yet"),
+        Some(Command::Acp) => {
+            let config = NilsConfig::load(None)?;
+            let agent = NilsAgent::from_config(&config, None, None)?;
+            nils_acp::serve_stdio(Arc::new(agent)).await?;
+        }
         Some(Command::Daemon { action }) => println!("nils daemon {action} is not wired yet"),
         Some(Command::Sessions { action }) => println!("nils sessions {action} is not wired yet"),
         Some(Command::Config { action }) => println!("nils config {action} is not wired yet"),

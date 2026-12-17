@@ -2040,10 +2040,12 @@ dependencies = [
  "async-trait",
  "futures",
  "nils-core",
+ "oi-kit-agent",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "url",
 ]
