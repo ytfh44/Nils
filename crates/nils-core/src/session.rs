@@ -1,14 +1,17 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use nils_vfs::MountTable;
 use oi_kit_agent::machine::MachineSession;
 use oi_kit_provider_types::conversation::Conversation;
 
 use crate::config::ApprovalMode;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NilsSession {
     pub id: String,
     pub workspace: PathBuf,
+    pub mounts: Arc<MountTable>,
     pub provider: String,
     pub model: String,
     pub mode: ApprovalMode,
@@ -20,6 +23,7 @@ impl NilsSession {
     pub fn new(
         id: impl Into<String>,
         workspace: PathBuf,
+        mounts: Arc<MountTable>,
         provider: impl Into<String>,
         model: impl Into<String>,
         mode: ApprovalMode,
@@ -27,6 +31,7 @@ impl NilsSession {
         Self {
             id: id.into(),
             workspace,
+            mounts,
             provider: provider.into(),
             model: model.into(),
             mode,

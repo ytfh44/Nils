@@ -30,7 +30,7 @@ fn definitions() -> Vec<Tool> {
     vec![
         tool(
             "read",
-            "Read a UTF-8 text file inside the workspace.",
+            "Read a UTF-8 text file from /work, /mem, /res or /help.",
             json!({
                 "type": "object",
                 "properties": {
@@ -44,7 +44,7 @@ fn definitions() -> Vec<Tool> {
         ),
         tool(
             "write",
-            "Create or overwrite a file inside the workspace.",
+            "Create or overwrite a file under /work or /mem.",
             json!({
                 "type": "object",
                 "properties": {
@@ -57,7 +57,7 @@ fn definitions() -> Vec<Tool> {
         ),
         tool(
             "ls",
-            "List entries of a directory inside the workspace.",
+            "List a directory under /work, /mem, /res or /help.",
             json!({
                 "type": "object",
                 "properties": {"path": {"type": "string"}},
@@ -66,7 +66,7 @@ fn definitions() -> Vec<Tool> {
         ),
         tool(
             "grep",
-            "Search file contents with a regex inside the workspace.",
+            "Search file contents with a regex under /work.",
             json!({
                 "type": "object",
                 "properties": {
@@ -80,7 +80,7 @@ fn definitions() -> Vec<Tool> {
         ),
         tool(
             "glob",
-            "Find files by glob inside the workspace.",
+            "Find files by glob under /work.",
             json!({
                 "type": "object",
                 "properties": {
@@ -106,7 +106,7 @@ fn definitions() -> Vec<Tool> {
         ),
         tool(
             "help",
-            "Describe the available Nils tools.",
+            "Describe the available Nils tools and mounts.",
             json!({
                 "type": "object",
                 "properties": {},
@@ -137,7 +137,7 @@ impl ToolProvider<NilsSession> for NilsToolProvider {
             "grep" => grep(session, &args).await,
             "glob" => glob(session, &args).await,
             "shell" => shell(session, &args).await,
-            "help" => Ok(help()),
+            "help" => Ok(help(session)),
             other => Err(ErrorData::invalid_params(
                 format!("unknown tool {other}"),
                 None,
@@ -154,15 +154,104 @@ fn text_arg(args: &JsonObject, name: &str) -> Result<String, ErrorData> {
         .ok_or_else(|| ErrorData::invalid_params(format!("missing string argument {name}"), None))
 }
 
-fn resolve_path(session: &NilsSession, raw: &str) -> Result<PathBuf, ErrorData> {
-    let path = Path::new(raw);
-    if path.is_absolute() {
+fn vfs_path(raw: &str) -> Result<String, ErrorData> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "." {
+        return Ok("/work".to_string());
+    }
+    if raw.starts_with('/') {
+        if raw == "/work"
+            || raw.starts_with("/work/")
+            || raw == "/mem"
+            || raw.starts_with("/mem/")
+            || raw == "/res"
+            || raw.starts_with("/res/")
+            || raw == "/help"
+            || raw.starts_with("/help/")
+        {
+            return Ok(raw.to_string());
+        }
         return Err(ErrorData::invalid_params(
-            "absolute paths are not allowed; use a workspace-relative path",
+            format!("unknown mount: {raw}; use /work, /mem, /res, or /help"),
             None,
         ));
     }
-    if path.components().any(|component| {
+    Ok(format!("/work/{}", raw.trim_start_matches("./")))
+}
+
+fn vfs_error(error: nils_vfs::VfsError) -> ErrorData {
+    ErrorData::invalid_params(error.to_string(), None)
+}
+
+async fn read(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
+    let path = vfs_path(&text_arg(args, "path")?)?;
+    let result = session.mounts.read(&path).await.map_err(vfs_error)?;
+    if result.bytes.len() > 1024 * 1024 {
+        return Err(ErrorData::invalid_params(
+            "file is larger than 1 MB; use grep or a range",
+            None,
+        ));
+    }
+    let text = String::from_utf8(result.bytes).map_err(|_| {
+        ErrorData::invalid_params(
+            "file is not valid UTF-8; binary reads are not supported yet",
+            None,
+        )
+    })?;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
+    let body = text
+        .lines()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(body)
+}
+
+async fn write(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
+    let path = vfs_path(&text_arg(args, "path")?)?;
+    let content = text_arg(args, "content")?;
+    let result = session
+        .mounts
+        .write(&path, content.as_bytes())
+        .await
+        .map_err(vfs_error)?;
+    Ok(format!("wrote {} bytes to {}", result.bytes, path))
+}
+
+async fn ls(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
+    let raw = args.get("path").and_then(Value::as_str).unwrap_or("/work");
+    let path = vfs_path(raw)?;
+    let mut names: Vec<String> = session
+        .mounts
+        .list_path(&path)
+        .await
+        .map_err(vfs_error)?
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    names.sort();
+    Ok(names.join("\n"))
+}
+
+fn local_path(session: &NilsSession, raw: &str) -> Result<PathBuf, ErrorData> {
+    let raw = raw.trim();
+    let workspace = session
+        .workspace
+        .canonicalize()
+        .map_err(|error| ErrorData::internal_error(format!("workspace: {error}"), None))?;
+    let relative = if let Some(rest) = raw.strip_prefix("/work") {
+        rest.trim_start_matches('/')
+    } else if raw.starts_with('/') {
+        return Err(ErrorData::invalid_params(
+            "grep and glob only support /work",
+            None,
+        ));
+    } else {
+        raw
+    };
+    if Path::new(relative).components().any(|component| {
         matches!(
             component,
             std::path::Component::ParentDir | std::path::Component::RootDir
@@ -173,93 +262,19 @@ fn resolve_path(session: &NilsSession, raw: &str) -> Result<PathBuf, ErrorData> 
             None,
         ));
     }
-    let root = session
-        .workspace
-        .canonicalize()
-        .map_err(|error| ErrorData::internal_error(format!("workspace: {error}"), None))?;
-    let joined = root.join(path);
-    let target = joined.canonicalize().unwrap_or_else(|_| joined.clone());
-    if !target.starts_with(&root) {
-        return Err(ErrorData::invalid_params(
-            "path escapes the workspace",
-            None,
-        ));
-    }
-    Ok(joined)
-}
-
-async fn read(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
-    let path = resolve_path(session, &text_arg(args, "path")?)?;
-    let raw = tokio::fs::read_to_string(&path).await.map_err(|error| {
-        ErrorData::internal_error(format!("read {}: {error}", path.display()), None)
-    })?;
-    if raw.len() > 1024 * 1024 {
-        return Err(ErrorData::invalid_params(
-            "file is larger than 1 MB; use grep or a range",
-            None,
-        ));
-    }
-    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
-    let body = raw
-        .lines()
-        .skip(offset)
-        .take(limit)
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(body)
-}
-
-async fn write(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
-    let path = resolve_path(session, &text_arg(args, "path")?)?;
-    let content = text_arg(args, "content")?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| ErrorData::internal_error(format!("mkdir: {error}"), None))?;
-    }
-    let tmp = path.with_extension("nils.tmp");
-    tokio::fs::write(&tmp, content.as_bytes())
-        .await
-        .map_err(|error| ErrorData::internal_error(format!("write: {error}"), None))?;
-    tokio::fs::rename(&tmp, &path)
-        .await
-        .map_err(|error| ErrorData::internal_error(format!("rename: {error}"), None))?;
-    Ok(format!(
-        "wrote {} bytes to {}",
-        content.len(),
-        path.display()
-    ))
-}
-
-async fn ls(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
-    let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let path = resolve_path(session, raw)?;
-    let mut entries = tokio::fs::read_dir(&path)
-        .await
-        .map_err(|error| ErrorData::internal_error(format!("ls: {error}"), None))?;
-    let mut names = Vec::new();
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .map_err(|error| ErrorData::internal_error(format!("ls: {error}"), None))?
-    {
-        names.push(entry.file_name().to_string_lossy().to_string());
-    }
-    names.sort();
-    Ok(names.join("\n"))
+    Ok(workspace.join(relative))
 }
 
 async fn grep(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
     let pattern = text_arg(args, "pattern")?;
     let regex = regex::Regex::new(&pattern)
         .map_err(|error| ErrorData::invalid_params(format!("regex: {error}"), None))?;
-    let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let raw = args.get("path").and_then(Value::as_str).unwrap_or("/work");
     let root = session
         .workspace
         .canonicalize()
         .map_err(|error| ErrorData::internal_error(format!("workspace: {error}"), None))?;
-    let start = resolve_path(session, raw)?;
+    let start = local_path(session, raw)?;
     let mut lines = Vec::new();
     let mut builder = ignore::WalkBuilder::new(&start);
     builder
@@ -297,12 +312,12 @@ async fn grep(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorD
 
 async fn glob(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
     let pattern = text_arg(args, "pattern")?;
-    let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let raw = args.get("path").and_then(Value::as_str).unwrap_or("/work");
     let root = session
         .workspace
         .canonicalize()
         .map_err(|error| ErrorData::internal_error(format!("workspace: {error}"), None))?;
-    let start = resolve_path(session, raw)?;
+    let start = local_path(session, raw)?;
     let matcher = globset::Glob::new(&pattern)
         .map_err(|error| ErrorData::invalid_params(format!("glob: {error}"), None))?
         .compile_matcher();
@@ -387,15 +402,17 @@ fn truncate_bytes(text: &str, max: usize) -> String {
     format!("{}...", &text[..end])
 }
 
-fn help() -> String {
-    [
-        "read: read a workspace file",
-        "write: atomically create or overwrite a workspace file",
-        "ls: list a workspace directory",
-        "grep: regex search workspace contents",
-        "glob: find workspace files by glob",
-        "shell: run sh -c in the workspace (no sandbox)",
-        "help: this list",
-    ]
-    .join("\n")
+fn help(session: &NilsSession) -> String {
+    let mounts = session
+        .mounts
+        .list()
+        .into_iter()
+        .map(|mount| format!("{} ({})", mount.point, mount.scheme))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Nils tools:\nread, write, ls, grep, glob, shell, help\n\nMounts:\n{mounts}\n\n\
+         /work is the workspace, /mem is session memory, /res holds read-only resources, \
+         /help has generated documentation."
+    )
 }

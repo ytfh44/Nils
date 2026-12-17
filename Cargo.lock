@@ -2075,6 +2075,7 @@ dependencies = [
  "futures",
  "globset",
  "ignore",
+ "nils-vfs",
  "oi-kit-agent",
  "oi-kit-context-management",
  "oi-kit-provider-types",

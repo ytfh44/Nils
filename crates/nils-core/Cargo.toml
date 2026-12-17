@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+nils-vfs = { path = "../nils-vfs" }
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true

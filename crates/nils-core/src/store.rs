@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use nils_vfs::MountTable;
 use oi_kit_agent::machine::{EffectHandler, SessionLoader};
 use oi_kit_agent::operation::{ConversationEffect, Emitter};
 use oi_kit_provider_types::conversation::Conversation;
@@ -84,6 +85,7 @@ impl NilsStore {
         mode: ApprovalMode,
         title: Option<String>,
     ) -> Result<NilsSession> {
+        let workspace: PathBuf = workspace.into();
         let id = Uuid::new_v4().to_string();
         let dir = self.session_dir(&id);
         std::fs::create_dir_all(&dir)
@@ -91,7 +93,7 @@ impl NilsStore {
         let meta = SessionMeta {
             version: SESSION_VERSION,
             id: id.clone(),
-            workspace: workspace.into(),
+            workspace: workspace.clone(),
             provider: provider.into(),
             model: model.into(),
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -101,15 +103,10 @@ impl NilsStore {
         std::fs::write(self.events_path(&id), b"")
             .with_context(|| format!("create events file for {id}"))?;
         self.seq.lock().unwrap().insert(id.clone(), 0);
-        Ok(NilsSession {
-            id,
-            workspace: meta.workspace,
-            provider: meta.provider,
-            model: meta.model,
-            mode,
-            title,
-            conversation: Some(Conversation::new_unvalidated(Vec::new())),
-        })
+        let mounts = Arc::new(MountTable::new(workspace.clone())?);
+        let mut session = NilsSession::new(id, workspace, mounts, meta.provider, meta.model, mode);
+        session.title = title;
+        Ok(session)
     }
 
     pub(crate) fn append_event(&self, id: &str, event: Event) -> Result<u64> {
@@ -195,15 +192,18 @@ impl SessionLoader<NilsSession> for NilsStore {
             .lock()
             .unwrap()
             .insert(session_id.to_string(), max_seq);
-        Ok(NilsSession {
-            id: meta.id,
-            workspace: meta.workspace,
-            provider: meta.provider,
-            model: meta.model,
-            mode: ApprovalMode::Ask,
-            title,
-            conversation: Some(Conversation::new_unvalidated(messages)),
-        })
+        let mounts = Arc::new(MountTable::new(meta.workspace.clone())?);
+        let mut session = NilsSession::new(
+            meta.id,
+            meta.workspace,
+            mounts,
+            meta.provider,
+            meta.model,
+            ApprovalMode::Ask,
+        );
+        session.title = title;
+        session.conversation = Some(Conversation::new_unvalidated(messages));
+        Ok(session)
     }
 }
 
