@@ -22,6 +22,9 @@ percent-encoding.workspace = true
 reqwest.workspace = true
 "oi-kit-agent" = { workspace = true }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser.workspace = true
 libc.workspace = true
