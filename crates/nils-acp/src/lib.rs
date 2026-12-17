@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use nils_core::agent::NilsAgent;
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::machine::SessionLoader;
+use oi_kit_provider_types::permission::Permission;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub mod daemon;
@@ -17,6 +19,7 @@ pub mod ws;
 #[derive(Clone, Default)]
 pub struct SessionRegistry {
     inner: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    permissions: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
 }
 
 impl SessionRegistry {
@@ -32,6 +35,24 @@ impl SessionRegistry {
 
     pub fn remove(&self, session_id: &str) {
         self.inner.lock().unwrap().remove(session_id);
+    }
+
+    fn register_permission(&self, request_id: &str) -> oneshot::Receiver<Value> {
+        let (tx, rx) = oneshot::channel();
+        self.permissions
+            .lock()
+            .unwrap()
+            .insert(request_id.to_string(), tx);
+        rx
+    }
+
+    fn resolve_permission(&self, request_id: &str, value: Value) -> bool {
+        if let Some(tx) = self.permissions.lock().unwrap().remove(request_id) {
+            let _ = tx.send(value);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -90,6 +111,12 @@ pub async fn serve_peer(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
+        if method.is_empty() {
+            if let Some(request_id) = id.as_ref().and_then(Value::as_str) {
+                sessions.resolve_permission(request_id, message.clone());
+            }
+            continue;
+        }
         match method {
             "initialize" => {
                 let result = json!({
@@ -150,17 +177,10 @@ pub async fn serve_peer(
                 let agent = Arc::clone(&agent);
                 let registry = sessions.clone();
                 tokio::spawn(async move {
-                    let result = agent.prompt(&session_id, &text, token).await;
-                    match result {
-                        Ok(turn) => {
-                            for event in &turn.events {
-                                if let Some(update) = event_update(&session_id, event) {
-                                    notify(&tx, "session/update", update);
-                                }
-                            }
-                            reply(&tx, id, json!({ "stopReason": "end_turn" }));
-                        }
-                        Err(error) => error_reply(&tx, id, -32000, error.to_string()),
+                    if let Err(error) =
+                        drive_prompt(&agent, &registry, &tx, &session_id, &text, token, id).await
+                    {
+                        error_reply(&tx, None, -32000, error.to_string());
                     }
                     registry.remove(&session_id);
                 });
@@ -200,6 +220,25 @@ pub async fn serve_peer(
                     }
                     Err(error) => error_reply(&tx, id, -32000, error.to_string()),
                 }
+            }
+            "nils/sessions/list" => match agent.store().list() {
+                Ok(list) => reply(&tx, id, json!({ "sessions": list })),
+                Err(error) => error_reply(&tx, id, -32000, error.to_string()),
+            },
+            "nils/config/get" => {
+                let mode = match agent.mode() {
+                    nils_core::ApprovalMode::Ask => "ask",
+                    nils_core::ApprovalMode::Auto => "auto",
+                };
+                reply(
+                    &tx,
+                    id,
+                    json!({
+                        "provider": agent.provider_name(),
+                        "model": agent.model_name(),
+                        "mode": mode
+                    }),
+                );
             }
             "" => {}
             other => error_reply(&tx, id, -32601, format!("unsupported method {other}")),
@@ -266,3 +305,121 @@ fn event_update(session_id: &str, event: &AgentEvent) -> Option<Value> {
 }
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+async fn drive_prompt(
+    agent: &Arc<NilsAgent>,
+    sessions: &SessionRegistry,
+    tx: &mpsc::UnboundedSender<Value>,
+    session_id: &str,
+    text: &str,
+    token: CancellationToken,
+    response_id: Option<Value>,
+) -> Result<()> {
+    agent.append_user_message(session_id, text)?;
+    loop {
+        let (_, events) = agent.run_pass(session_id, token.clone()).await?;
+        for event in &events {
+            if let Some(update) = event_update(session_id, event) {
+                notify(tx, "session/update", update);
+            }
+        }
+        let pending = agent.pending_confirmations(session_id).await?;
+        if pending.is_empty() {
+            break;
+        }
+        for request in pending {
+            let permission = request_permission(sessions, tx, session_id, &request).await;
+            agent.append_confirmation(session_id, &request.id, permission)?;
+        }
+    }
+    let stop_reason = if token.is_cancelled() {
+        "cancelled"
+    } else {
+        "end_turn"
+    };
+    reply(tx, response_id, json!({ "stopReason": stop_reason }));
+    Ok(())
+}
+
+async fn request_permission(
+    sessions: &SessionRegistry,
+    tx: &mpsc::UnboundedSender<Value>,
+    session_id: &str,
+    request: &nils_core::agent::PendingConfirmation,
+) -> Permission {
+    let request_id = format!("perm-{}", uuid::Uuid::new_v4());
+    let receiver = sessions.register_permission(&request_id);
+    let params = json!({
+        "sessionId": session_id,
+        "toolCall": {
+            "toolCallId": request.id,
+            "title": request.tool_name,
+            "kind": "other",
+            "status": "pending"
+        },
+        "options": [
+            {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"},
+            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+            {"optionId": "reject_always", "name": "Always deny", "kind": "reject_always"}
+        ]
+    });
+    let _ = tx.send(json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "session/request_permission",
+        "params": params
+    }));
+    match tokio::time::timeout(Duration::from_secs(60), receiver).await {
+        Ok(Ok(value)) => permission_from(&value),
+        _ => Permission::DenyOnce,
+    }
+}
+
+fn permission_from(value: &Value) -> Permission {
+    let option = value
+        .pointer("/result/outcome/optionId")
+        .or_else(|| value.pointer("/result/optionId"))
+        .and_then(Value::as_str);
+    match option {
+        Some("allow_always") => Permission::AlwaysAllow,
+        Some("allow_once") => Permission::AllowOnce,
+        Some("reject_always") => Permission::AlwaysDeny,
+        _ => Permission::DenyOnce,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_permission_options() {
+        assert_eq!(
+            permission_from(&json!({
+                "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+            })),
+            Permission::AllowOnce
+        );
+        assert_eq!(
+            permission_from(&json!({
+                "result": {"outcome": {"outcome": "selected", "optionId": "reject_always"}}
+            })),
+            Permission::AlwaysDeny
+        );
+        assert_eq!(
+            permission_from(&json!({
+                "result": {"outcome": {"outcome": "cancelled"}}
+            })),
+            Permission::DenyOnce
+        );
+    }
+
+    #[test]
+    fn joins_text_prompt_blocks() {
+        let params = json!({"prompt": [
+            {"type": "text", "text": "one"},
+            {"type": "image", "data": "x"},
+            {"type": "text", "text": "two"}
+        ]});
+        assert_eq!(prompt_text(&params), "one\ntwo");
+    }
+}

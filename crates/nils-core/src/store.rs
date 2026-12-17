@@ -48,6 +48,16 @@ struct EventRecord {
     event: Event,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub workspace: PathBuf,
+    pub provider: String,
+    pub model: String,
+    pub created_at: String,
+    pub title: Option<String>,
+}
+
 pub struct NilsStore {
     root: PathBuf,
     mcp_servers: Vec<(String, McpServerConfig)>,
@@ -69,6 +79,34 @@ impl NilsStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn list(&self) -> Result<Vec<SessionInfo>> {
+        let directory = self.root.join("sessions");
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let mut sessions = Vec::new();
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Ok(meta) = self.load_meta(&entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            sessions.push(SessionInfo {
+                id: meta.id,
+                workspace: meta.workspace,
+                provider: meta.provider,
+                model: meta.model,
+                created_at: meta.created_at,
+                title: meta.title,
+            });
+        }
+        sessions.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        Ok(sessions)
     }
 
     fn session_dir(&self, id: &str) -> PathBuf {

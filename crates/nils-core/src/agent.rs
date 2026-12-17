@@ -6,10 +6,13 @@ use anyhow::Result;
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::machine::SessionLoader;
 use oi_kit_agent::operation::Emitter;
+use oi_kit_agent::tool_approval::confirmation_response_message;
 use oi_kit_provider_types::base::Provider;
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{ActionRequiredData, Message, MessageContent};
 use oi_kit_provider_types::model::ModelConfig;
+use oi_kit_provider_types::permission::Permission;
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +26,14 @@ pub struct TurnResult {
     pub session_id: String,
     pub text: String,
     pub events: Vec<AgentEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingConfirmation {
+    pub id: String,
+    pub tool_name: String,
+    pub arguments: Map<String, Value>,
+    pub prompt: Option<String>,
 }
 
 pub struct NilsAgent {
@@ -72,6 +83,18 @@ impl NilsAgent {
         &self.store
     }
 
+    pub fn mode(&self) -> ApprovalMode {
+        self.mode
+    }
+
+    pub fn provider_name(&self) -> &str {
+        self.provider.get_name()
+    }
+
+    pub fn model_name(&self) -> &str {
+        &self.model_config.model_name
+    }
+
     pub fn create_session(&self, workspace: PathBuf, title: Option<String>) -> Result<NilsSession> {
         self.store.create(
             workspace,
@@ -82,17 +105,44 @@ impl NilsAgent {
         )
     }
 
+    pub fn append_user_message(&self, session_id: &str, text: &str) -> Result<()> {
+        let message = Message::user()
+            .with_text(text)
+            .with_generated_id_if_missing();
+        self.store.append_message(session_id, message)?;
+        Ok(())
+    }
+
     pub async fn prompt(
         &self,
         session_id: &str,
         text: &str,
         cancel: CancellationToken,
     ) -> Result<TurnResult> {
-        let message = Message::user()
-            .with_text(text)
-            .with_generated_id_if_missing();
-        self.store.append_message(session_id, message)?;
-        let _session = self.store.load(session_id).await?;
+        self.append_user_message(session_id, text)?;
+        let (session, events) = self.run_pass(session_id, cancel).await?;
+        if !pending_from(session.conversation.as_ref()).is_empty() {
+            anyhow::bail!(
+                "approval required but the session is non-interactive; rerun with --mode auto or use the TUI"
+            );
+        }
+        let text = last_assistant_text(&events);
+        self.store
+            .set_title(session_id, text.chars().take(80).collect::<String>())
+            .ok();
+        Ok(TurnResult {
+            session_id: session_id.to_string(),
+            text,
+            events,
+        })
+    }
+
+    pub async fn run_pass(
+        &self,
+        session_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<(NilsSession, Vec<AgentEvent>)> {
+        self.store.load(session_id).await?;
         let context_limit = self
             .provider
             .get_context_limit(&self.model_config.model_name, None)
@@ -128,20 +178,28 @@ impl NilsAgent {
         while let Some(event) = rx.recv().await {
             events.push(event);
         }
-        if has_pending_confirmation(session.conversation.as_ref()) {
-            anyhow::bail!(
-                "approval required but the session is non-interactive; rerun with --mode auto or use the TUI"
-            );
-        }
-        let text = last_assistant_text(&events);
-        self.store
-            .set_title(session_id, text.chars().take(80).collect::<String>())
-            .ok();
-        Ok(TurnResult {
-            session_id: session_id.to_string(),
-            text,
-            events,
-        })
+        Ok((session, events))
+    }
+
+    pub async fn pending_confirmations(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PendingConfirmation>> {
+        let session = self.store.load(session_id).await?;
+        Ok(pending_from(session.conversation.as_ref()))
+    }
+
+    pub fn append_confirmation(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        permission: Permission,
+    ) -> Result<()> {
+        self.store.append_message(
+            session_id,
+            confirmation_response_message(request_id, permission),
+        )?;
+        Ok(())
     }
 }
 
@@ -165,17 +223,17 @@ fn last_assistant_text(events: &[AgentEvent]) -> String {
         .unwrap_or_default()
 }
 
-fn has_pending_confirmation(conversation: Option<&Conversation>) -> bool {
+fn pending_from(conversation: Option<&Conversation>) -> Vec<PendingConfirmation> {
     let Some(conversation) = conversation else {
-        return false;
+        return Vec::new();
     };
-    let answered: HashSet<&str> = conversation
+    let answered: HashSet<String> = conversation
         .messages()
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|content| match content {
             MessageContent::ActionRequired(action) => match &action.data {
-                ActionRequiredData::ToolConfirmationResponse { id, .. } => Some(id.as_str()),
+                ActionRequiredData::ToolConfirmationResponse { id, .. } => Some(id.clone()),
                 _ => None,
             },
             _ => None,
@@ -185,11 +243,22 @@ fn has_pending_confirmation(conversation: Option<&Conversation>) -> bool {
         .messages()
         .iter()
         .flat_map(|message| &message.content)
-        .any(|content| match content {
+        .filter_map(|content| match content {
             MessageContent::ActionRequired(action) => match &action.data {
-                ActionRequiredData::ToolConfirmation { id, .. } => !answered.contains(id.as_str()),
-                _ => false,
+                ActionRequiredData::ToolConfirmation {
+                    id,
+                    tool_name,
+                    arguments,
+                    prompt,
+                } if !answered.contains(id) => Some(PendingConfirmation {
+                    id: id.clone(),
+                    tool_name: tool_name.clone(),
+                    arguments: arguments.clone(),
+                    prompt: prompt.clone(),
+                }),
+                _ => None,
             },
-            _ => false,
+            _ => None,
         })
+        .collect()
 }

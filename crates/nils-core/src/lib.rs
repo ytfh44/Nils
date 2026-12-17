@@ -15,6 +15,6 @@ pub mod tools;
 pub use agent::{NilsAgent, TurnResult};
 pub use config::{ApprovalMode, NilsConfig};
 pub use session::NilsSession;
-pub use store::NilsStore;
+pub use store::{NilsStore, SessionInfo};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

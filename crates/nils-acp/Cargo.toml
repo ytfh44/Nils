@@ -18,6 +18,7 @@ tempfile.workspace = true
 nils-core = { path = "../nils-core" }
 nils-vfs = { path = "../nils-vfs" }
 "oi-kit-agent" = { workspace = true }
+"oi-kit-provider-types" = { workspace = true }
 anyhow.workspace = true
 axum.workspace = true
 uuid.workspace = true

@@ -44,6 +44,19 @@ impl Provider for MockProvider {
                     None,
                 ))])));
             }
+            if let Some(path) = text.strip_prefix("write ") {
+                let call = CallToolRequestParams::new("write").with_arguments(
+                    serde_json::json!({ "path": path.trim(), "content": "hello from mock" })
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                let request = Message::assistant().with_tool_request("mock_write", Ok(call));
+                return Ok(Box::pin(futures::stream::iter(vec![Ok((
+                    Some(request),
+                    None,
+                ))])));
+            }
             if message
                 .content
                 .iter()
