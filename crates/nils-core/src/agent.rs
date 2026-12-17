@@ -92,11 +92,16 @@ impl NilsAgent {
             .with_generated_id_if_missing();
         self.store.append_message(session_id, message)?;
         let _session = self.store.load(session_id).await?;
+        let context_limit = self
+            .provider
+            .get_context_limit(&self.model_config.model_name, None)
+            .await;
         let machine = build_machine(
             self.provider.clone(),
             self.model_config.clone(),
             self.mode,
             self.max_turns,
+            context_limit,
             cancel.clone(),
         );
         let (tx, mut rx) = mpsc::unbounded_channel();

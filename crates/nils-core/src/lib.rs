@@ -4,6 +4,7 @@ pub mod agent;
 pub mod approval;
 pub mod config;
 pub mod effect;
+pub mod estimator;
 pub mod machine;
 pub mod prompt;
 pub mod provider;

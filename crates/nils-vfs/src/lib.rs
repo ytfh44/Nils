@@ -511,6 +511,7 @@ impl MountTable {
         let local = Arc::new(LocalProvider::new(workspace)?);
         let mem: Arc<dyn Provider> = Arc::new(MemProvider::default());
         let help: Arc<dyn Provider> = Arc::new(HelpProvider::new());
+        let web: Arc<dyn Provider> = Arc::new(web::WebProvider::new()?);
         Ok(Self {
             mounts: RwLock::new(vec![
                 Mount {
@@ -526,6 +527,11 @@ impl MountTable {
                 Mount {
                     point: "/help".to_string(),
                     provider: help,
+                    policy: Policy::ReadOnly,
+                },
+                Mount {
+                    point: "/res".to_string(),
+                    provider: web,
                     policy: Policy::ReadOnly,
                 },
             ]),
@@ -683,6 +689,8 @@ impl MountTable {
 pub fn is_url(raw: &str) -> bool {
     raw.contains("://")
 }
+
+pub mod web;
 
 #[cfg(target_os = "linux")]
 pub mod fuse;

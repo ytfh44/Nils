@@ -35,6 +35,12 @@ impl MachineEffect for NilsEffect {
     }
 }
 
+impl oi_kit_agent::compaction::CompactionEffect for NilsEffect {
+    fn compact(conversation: Conversation) -> Self {
+        Self::Conversation(ConversationEffect::ReplaceConversation(conversation))
+    }
+}
+
 impl InferenceEffect for NilsEffect {
     fn record_usage(usage: ProviderUsage) -> Self {
         Self::Usage(Box::new(usage))
