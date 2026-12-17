@@ -51,7 +51,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-FUSE tests skip automatically when `/dev/fuse` is unavailable; such machines use the degraded mode.
+FUSE tests skip automatically when `/dev/fuse` is unavailable; such machines use the degraded mode. The GitHub Actions candidate lives in `ci/github-actions.yml`; after granting the `workflow` scope, move it to `.github/workflows/ci.yml`.
 
 ## Docs
 

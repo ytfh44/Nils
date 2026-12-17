@@ -55,7 +55,7 @@ curl http://127.0.0.1:<port>/health   # ok
 
 | 缺口 | 影响 | 状态 |
 | --- | --- | --- |
-| GitHub Actions workflow 无法推送 | 缺 CI | 阻塞于 OAuth token 的 `workflow` scope；候选文件 `/tmp/nils-ci.yml` |
+| GitHub Actions workflow 无法推送 | 缺 CI | 阻塞于 OAuth token 的 `workflow` scope；候选文件 `ci/github-actions.yml`（需移动到 `.github/workflows/ci.yml`） |
 | MCP live 覆盖 | 已补 Python fixture 集成测试 | `reads_a_resource_from_a_live_mcp_server` 通过 |
 | `/diff` 是文本 git diff | 没有视觉 diff | 可用但非最终形态 |
 | TUI 无 resume/fork/model picker | 仅最小客户端 | 按 v0 范围 |

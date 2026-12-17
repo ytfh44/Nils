@@ -51,7 +51,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-FUSE 测试在 `/dev/fuse` 不可用时自动跳过；没有 FUSE 的机器会走 degraded 模式。
+FUSE 测试在 `/dev/fuse` 不可用时自动跳过；没有 FUSE 的机器会走 degraded 模式。GitHub Actions workflow 候选在 `ci/github-actions.yml`，授权 `workflow` scope 后移动到 `.github/workflows/ci.yml`。
 
 ## 文档
 
