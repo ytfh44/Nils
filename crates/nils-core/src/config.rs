@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use serde::de;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +12,48 @@ pub enum ApprovalMode {
     Ask,
     Auto,
 }
+
+/// Decision applied to a single approval tier (read / write / exec).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalTier {
+    #[default]
+    Ask,
+    Allow,
+    Deny,
+}
+
+pub type ApprovalLevel = ApprovalTier;
+pub type ApprovalAction = ApprovalTier;
+pub type ApprovalDecision = ApprovalTier;
+pub type TierDecision = ApprovalTier;
+
+/// Per-tier approval matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalMatrix {
+    pub read: ApprovalTier,
+    pub write: ApprovalTier,
+    pub exec: ApprovalTier,
+}
+
+impl Default for ApprovalMatrix {
+    fn default() -> Self {
+        Self {
+            read: ApprovalTier::Allow,
+            write: ApprovalTier::Ask,
+            exec: ApprovalTier::Ask,
+        }
+    }
+}
+
+pub type ApprovalTiers = ApprovalMatrix;
+pub type ApprovalPermissions = ApprovalMatrix;
+pub type TierMatrix = ApprovalMatrix;
+pub type ApprovalLevels = ApprovalMatrix;
+pub type PermissionMatrix = ApprovalMatrix;
+pub type ApprovalPolicy = ApprovalMatrix;
+pub type ApprovalPolicyMatrix = ApprovalMatrix;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,10 +79,101 @@ impl Default for NilsConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct ApprovalConfig {
     pub mode: ApprovalMode,
+    #[serde(default)]
+    pub matrix: ApprovalMatrix,
+    #[serde(default, skip_serializing)]
+    pub tiers: ApprovalMatrix,
+    #[serde(default, skip_serializing)]
+    pub permissions: ApprovalMatrix,
+    #[serde(default, skip_serializing)]
+    pub levels: ApprovalMatrix,
+    #[serde(default, skip_serializing)]
+    pub policy: ApprovalMatrix,
+    #[serde(default, skip_serializing)]
+    pub read: ApprovalTier,
+    #[serde(default, skip_serializing)]
+    pub write: ApprovalTier,
+    #[serde(default, skip_serializing)]
+    pub exec: ApprovalTier,
+}
+
+impl Default for ApprovalConfig {
+    fn default() -> Self {
+        let matrix = ApprovalMatrix::default();
+        Self {
+            mode: ApprovalMode::default(),
+            matrix: matrix.clone(),
+            tiers: matrix.clone(),
+            permissions: matrix.clone(),
+            levels: matrix.clone(),
+            policy: matrix.clone(),
+            read: matrix.read,
+            write: matrix.write,
+            exec: matrix.exec,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ApprovalConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        #[derive(Deserialize, Default)]
+        struct Raw {
+            #[serde(default)]
+            mode: Option<ApprovalMode>,
+            #[serde(default)]
+            matrix: Option<ApprovalMatrix>,
+            #[serde(default)]
+            tiers: Option<ApprovalMatrix>,
+            #[serde(default)]
+            permissions: Option<ApprovalMatrix>,
+            #[serde(default)]
+            levels: Option<ApprovalMatrix>,
+            #[serde(default)]
+            policy: Option<ApprovalMatrix>,
+            #[serde(default)]
+            read: Option<ApprovalTier>,
+            #[serde(default)]
+            write: Option<ApprovalTier>,
+            #[serde(default)]
+            exec: Option<ApprovalTier>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let mut matrix = raw
+            .matrix
+            .or(raw.tiers)
+            .or(raw.permissions)
+            .or(raw.levels)
+            .or(raw.policy)
+            .unwrap_or_default();
+        if let Some(value) = raw.read {
+            matrix.read = value;
+        }
+        if let Some(value) = raw.write {
+            matrix.write = value;
+        }
+        if let Some(value) = raw.exec {
+            matrix.exec = value;
+        }
+        Ok(Self {
+            mode: raw.mode.unwrap_or_default(),
+            matrix: matrix.clone(),
+            tiers: matrix.clone(),
+            permissions: matrix.clone(),
+            levels: matrix.clone(),
+            policy: matrix.clone(),
+            read: matrix.read,
+            write: matrix.write,
+            exec: matrix.exec,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -133,6 +267,11 @@ pub fn default_config_text() -> &'static str {
         "\n",
         "[approval]\n",
         "mode = \"ask\"\n",
+        "\n",
+        "[approval.matrix]\n",
+        "read = \"allow\"\n",
+        "write = \"ask\"\n",
+        "exec = \"ask\"\n",
         "\n",
         "[providers.openai]\n",
         "api_key_env = \"OPENAI_API_KEY\"\n",

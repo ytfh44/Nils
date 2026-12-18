@@ -14,7 +14,10 @@ pub mod store;
 pub mod tools;
 
 pub use agent::{NilsAgent, TurnResult};
-pub use config::{ApprovalMode, NilsConfig};
+pub use config::{
+    ApprovalAction, ApprovalConfig, ApprovalDecision, ApprovalMatrix, ApprovalMode, ApprovalTier,
+    ApprovalTiers, NilsConfig,
+};
 pub use selector::{Selector, SelectorError, parse_selector};
 pub use session::NilsSession;
 pub use store::{NilsStore, SessionInfo};
