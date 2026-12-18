@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use nils_core::agent::NilsAgent;
+use nils_core::{ApprovalMatrix, ApprovalMode, NilsConfig};
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::machine::SessionLoader;
 use oi_kit_provider_types::conversation::message::MessageContent;
@@ -278,18 +279,19 @@ pub async fn serve_peer(
                 }
             }
             "nils/config/get" => {
-                let mode = match agent.mode() {
-                    nils_core::ApprovalMode::Ask => "ask",
-                    nils_core::ApprovalMode::Auto => "auto",
-                };
+                let config = NilsConfig::load(None).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "nils/config/get: falling back to defaults");
+                    NilsConfig::default()
+                });
                 reply(
                     &tx,
                     id,
-                    json!({
-                        "provider": agent.provider_name(),
-                        "model": agent.model_name(),
-                        "mode": mode
-                    }),
+                    config_get_payload(
+                        agent.provider_name(),
+                        agent.model_name(),
+                        agent.mode(),
+                        &config.approval.matrix,
+                    ),
                 );
             }
             "" => {}
@@ -304,6 +306,24 @@ fn reply(tx: &mpsc::UnboundedSender<Value>, id: Option<Value>, result: Value) {
         return;
     };
     let _ = tx.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+}
+
+fn config_get_payload(
+    provider: &str,
+    model: &str,
+    mode: ApprovalMode,
+    matrix: &ApprovalMatrix,
+) -> Value {
+    let mode = match mode {
+        ApprovalMode::Ask => "ask",
+        ApprovalMode::Auto => "auto",
+    };
+    json!({
+        "provider": provider,
+        "model": model,
+        "mode": mode,
+        "approval": matrix,
+    })
 }
 
 fn error_reply(tx: &mpsc::UnboundedSender<Value>, id: Option<Value>, code: i64, message: String) {
@@ -503,5 +523,43 @@ mod tests {
             {"type": "text", "text": "two"}
         ]});
         assert_eq!(prompt_text(&params), "one\ntwo");
+    }
+
+    #[test]
+    fn config_get_includes_approval_tiers() {
+        let matrix = ApprovalMatrix {
+            read: nils_core::ApprovalTier::Allow,
+            write: nils_core::ApprovalTier::Ask,
+            exec: nils_core::ApprovalTier::Deny,
+        };
+        let payload = config_get_payload("mock", "mock-model", ApprovalMode::Auto, &matrix);
+        assert_eq!(
+            payload,
+            json!({
+                "provider": "mock",
+                "model": "mock-model",
+                "mode": "auto",
+                "approval": {
+                    "read": "allow",
+                    "write": "ask",
+                    "exec": "deny"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn config_get_uses_default_matrix_from_config() {
+        let config = NilsConfig::default();
+        let payload = config_get_payload(
+            "provider",
+            "model",
+            ApprovalMode::Ask,
+            &config.approval.matrix,
+        );
+        assert_eq!(payload["approval"]["read"], "allow");
+        assert_eq!(payload["approval"]["write"], "ask");
+        assert_eq!(payload["approval"]["exec"], "ask");
+        assert_eq!(payload["mode"], "ask");
     }
 }
