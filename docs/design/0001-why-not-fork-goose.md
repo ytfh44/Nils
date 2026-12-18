@@ -1,121 +1,121 @@
-# 为什么 Nils 不 fork goose
+# Why Nils does not fork goose
 
-> 决策记录：为什么不把 Nils 长在 goose 上。评估对象是 `aaif-goose/goose` 1.64.0。
+> Decision record: why Nils is not grown on top of goose. The subject of the evaluation is `aaif-goose/goose` 1.64.0.
 
-## 结论
+## Conclusion
 
-**goose 是 oi-kit 的参考产品，不是 Nils 的底座。Nils 只依赖 oi-kit 的发布契约与 ACP 标准，不依赖 `goose` crate。**
+**goose is oi-kit's reference product, not Nils's foundation. Nils depends only on oi-kit's release contract and the ACP standard, never on the `goose` crate.**
 
-这不是“goose 不好”，而是分层问题：goose 把产品决策（会话库、权限、平台扩展、桌面/CLI）与运行时（状态机、provider、MCP、压缩）揉在一个不可稳定的 crate 里；Nils 需要的是后者，并且需要一个完全不同的环境边界（FUSE namespace + harness 沙箱）。
+This is not a claim that goose is bad; it is a question of layers. goose kneads product decisions (session store, permissions, platform extensions, desktop/CLI) together with the runtime (state machine, providers, MCP, compaction) into one crate that cannot be stable. Nils needs the latter, and it needs a completely different environment boundary (FUSE namespace + harness sandbox).
 
 ---
 
-## 1. 先把两个东西分清
+## 1. Separate the two things first
 
-| 层 | 内容 | 对外稳定性 |
+| Layer | Contents | External stability |
 | --- | --- | --- |
-| **oi-kit** | `StateMachine`、`Operation`、provider trait/实现、MCP client、compaction、skills、`ToolApproval` | 发布到 crates.io；`version_group = "oi-kit"`；semver 检查（部分 crate 关闭） |
-| **goose** | `SessionManager`（SQLite）、`PermissionManager`、platform extensions、`AcpServer`、config/recipe/scheduler、CLI/桌面 | 明确声明**不是稳定 API**；operation 全是 `pub(super)`/`mod` |
+| **oi-kit** | `StateMachine`, `Operation`, provider traits/implementations, MCP client, compaction, skills, `ToolApproval` | Published to crates.io; `version_group = "oi-kit"`; semver checked (disabled for some crates) |
+| **goose** | `SessionManager` (SQLite), `PermissionManager`, platform extensions, `AcpServer`, config/recipe/scheduler, CLI/desktop | Explicitly declared **not a stable API**; operations are all `pub(super)`/`mod` |
 
-goose 依赖 oi-kit（`pub use oi_kit_*`）；反过来只有 `oi-kit-agent -> goose-acp-types` 一条 wire 类型的回边。换句话说：**goose 是 oi-kit 的第一个消费者，而不是它的上游。**
+goose depends on oi-kit (`pub use oi_kit_*`); in the other direction there is exactly one wire-type edge, `oi-kit-agent -> goose-acp-types`. In other words: **goose is oi-kit's first consumer, not its upstream.**
 
-Nils 如果 fork goose，就会把“消费者”当成“库”，从此为它的产品假设付费。
-
----
-
-## 2. 六个不可绕过的耦合点
-
-### 2.1 没有 VFS 缝，只有宿主路径
-
-goose 的文件工具直接吃宿主路径（`edit` 的 `resolve_path` 对绝对路径原样返回，`shell` 直接起 `$SHELL`）；`sources.rs` 只是 skill/project 的 CRUD，不是文件系统抽象，整个仓库没有 `FileSystem`/`Vfs`/`Mount` trait。
-
-要加 FUSE namespace，不是“加一个 extension”，而是同时改 read/write/edit/tree、目录扫描、memory 落点、recipe/scheduler 的路径解析、shell 的 cwd，以及所有把 `PathBuf` 当真的地方。**这是跨模块重构，不是功能。**
-
-### 2.2 生命周期与 daemon 相反
-
-goose 的运行时是 per-session 的（LRU 常驻会话，桌面端每个窗口一个 `goose serve` lease）。
-
-FUSE 挂载点必须比一个会话长、能跨客户端共享、能在 agent 崩溃后独立清理。把 mount 塞进一个随窗口生灭的进程，等于把基础设施绑在 UI 生命周期上。
-
-### 2.3 信任边界反了
-
-goose 的安全模型是“审批 + 可选 hooks/adversary”，不是“边界”：shell 没有命令白名单、没有沙箱；文件工具接受任意绝对路径；MCP stdio server 以用户全权限运行；prompt-injection 检测默认关闭。
-
-Nils 的核心命题是“harness 管边界、agent 管边界内”。如果 FUSE/沙箱长在 agent 进程里，agent 就同时是被约束者和约束执行者——这正是要消除的 ambient authority。
-
-### 2.4 API 是流沙
-
-`goose` 与 `goose-cli` 的 `pub` 明确不是稳定 API；operation 是 `pub(super)`，`build_state_machine` 是 `pub(crate)`。
-
-一个要活很多年的产品，不该把基础层建在“随时可能改的内部类型”上。oi-kit 是发布契约；goose 不是。
-
-### 2.5 平台耦合
-
-goose 要同时支持 macOS/Linux/Windows；FUSE/virtio-fs/landlock 是 Linux 中心。把环境层塞进 goose，会让所有平台背上 Linux-only 依赖与 cfg 分支，或者逼 goose 放弃一部分平台。
-
-### 2.6 多消费者被锁死
-
-环境层应该同时服务 Nils、别的 agent、人和 CI。做成 goose 内部功能，就只有 goose 能用；做成独立层（FUSE daemon + ACP），所有客户端都能接。
+If Nils forked goose, it would treat a consumer as a library and pay for its product assumptions from then on.
 
 ---
 
-## 3. 如果 fork，实际会发生什么
+## 2. Six coupling points that cannot be bypassed
 
-1. **起点是 goose 的完整历史**，每次上游重构都要 merge；而 Nils 的 VFS/FUSE 改动会与 `developer`、`session`、`acp` 持续冲突。
-2. **两条不兼容的会话模型**：goose 的 SQLite `SessionManager` 与 Nils 的 JSONL 事件日志；fork 后要么双写，要么改掉 goose 的 store，牵动 ACP/CLI/desktop。
-3. **两条权限模型**：goose 的 `permission.yaml` 是单用户全局；Nils 需要 per-session mount 能力与 broker。混在一起会让“审批”和“边界”继续混淆。
-4. **安全回归**：为了兼容 goose 的 host shell，Nils 很难把 shell 真正关进 FUSE/沙箱；最后会得到“看起来有边界、实际能绕”的产品。
-5. **测试面爆炸**：goose 的 desktop/CLI/ACP 测试全部要跟着 Nils 的改动跑；Nils 自己的验收被淹没。
+### 2.1 No VFS seam, only host paths
+
+goose's file tools take host paths directly (`edit`'s `resolve_path` returns absolute paths unchanged, `shell` starts `$SHELL` directly); `sources.rs` is just CRUD for skills/projects, not a filesystem abstraction, and the whole repository has no `FileSystem`/`Vfs`/`Mount` trait.
+
+Adding a FUSE namespace is not "adding an extension": it means changing read/write/edit/tree, directory scans, memory locations, recipe/scheduler path resolution, shell cwd, and every place that treats a `PathBuf` as real - all at once. **That is a cross-module refactor, not a feature.**
+
+### 2.2 Lifecycle is the opposite of a daemon
+
+goose's runtime is per-session (LRU-resident sessions; on desktop each window gets a `goose serve` lease).
+
+A FUSE mount point must outlive a session, be shared across clients, and be cleaned up independently after an agent crash. Putting a mount inside a process that lives and dies with a window ties infrastructure to the UI lifecycle.
+
+### 2.3 The trust boundary is inverted
+
+goose's security model is "approval + optional hooks/adversary", not "boundary": shell has no command allowlist and no sandbox; file tools accept arbitrary absolute paths; MCP stdio servers run with the user's full privileges; prompt-injection detection is off by default.
+
+Nils's core proposition is "the harness owns the boundary, the agent owns what happens inside it". If FUSE/sandbox lives inside the agent process, the agent is both the constrained party and the enforcer - exactly the ambient authority we want to eliminate.
+
+### 2.4 The API is quicksand
+
+The `pub` API of `goose` and `goose-cli` is explicitly not stable; operations are `pub(super)`, and `build_state_machine` is `pub(crate)`.
+
+A product meant to live for many years should not build its foundation on "internal types that may change at any time". oi-kit is a release contract; goose is not.
+
+### 2.5 Platform coupling
+
+goose supports macOS/Linux/Windows; FUSE/virtio-fs/landlock are Linux-centric. Putting the environment layer inside goose would burden every platform with Linux-only dependencies and cfg branches, or force goose to give up some platforms.
+
+### 2.6 Locked to a single consumer
+
+The environment layer should serve Nils, other agents, people, and CI at the same time. As a goose-internal feature, only goose could use it; as an independent layer (FUSE daemon + ACP), every client can connect.
 
 ---
 
-## 4. 三种姿势与选择
+## 3. What would actually happen if we forked
 
-| 姿势 | 复用 | 代价 | 适用 |
+1. **The starting point is goose's full history**, so every upstream refactor must be merged; and Nils's VFS/FUSE changes would keep conflicting with `developer`, `session`, and `acp`.
+2. **Two incompatible session models**: goose's SQLite `SessionManager` and Nils's JSONL event log; after the fork you either double-write or replace goose's store, dragging ACP/CLI/desktop along.
+3. **Two permission models**: goose's `permission.yaml` is a single global user setting; Nils needs per-session mount capabilities and a broker. Mixing them keeps "approval" and "boundary" confused.
+4. **Security regressions**: to stay compatible with goose's host shell, Nils would struggle to actually confine shell in FUSE/a sandbox; the result would be a product that "looks bounded but can be bypassed".
+5. **Test surface explosion**: goose's desktop/CLI/ACP tests all have to run against Nils's changes; Nils's own acceptance gets drowned out.
+
+---
+
+## 4. Three postures and the choice
+
+| Posture | Reuse | Cost | Fits |
 | --- | --- | --- | --- |
-| **A. 嵌入 oi-kit**（选择） | 状态机、operation、provider、MCP、压缩、技能 | 自己实现 session store、工具、VFS、FUSE、ACP | Nils 这种“新 harness” |
-| B. Fork goose 产品层 | 会话/权限/平台扩展/ACP/桌面 | 跟 goose 内部重构；`pub` 不稳定；VFS 改造跨模块 | 只做 goose 的小改 |
-| C. ACP 客户端 | 后端全部 | 受 ACP 面约束；深度定制要加 `_goose/*` | 只换 UI |
+| **A. Embed oi-kit** (chosen) | State machine, operations, providers, MCP, compaction, skills | Implement the session store, tools, VFS, FUSE, and ACP yourself | A "new harness" like Nils |
+| B. Fork goose's product layer | Sessions/permissions/platform extensions/ACP/desktop | Track goose's internal refactors; `pub` is unstable; VFS work spans modules | Small tweaks to goose only |
+| C. ACP client | The entire backend | Constrained by the ACP surface; deep customization needs `_goose/*` | Swapping only the UI |
 
-Nils 选 A，并且把 C 作为未来的第二消费者路径（`nils acp` 与 `nilsd` 都讲 ACP）。
+Nils chooses A, and keeps C as a future second-consumer path (`nils acp` and `nilsd` both speak ACP).
 
 ---
 
-## 5. 借什么，不借什么
+## 5. What to borrow, what not to borrow
 
-**借（模式，不借代码）**
+**Borrow (patterns, not code)**
 
-| 模式 | 为什么 |
+| Pattern | Why |
 | --- | --- |
-| operation 的有序流水线 | 审批、压缩、预算、重试各有位置；顺序即策略 |
-| effect 作为唯一写通道 | 运行时与存储解耦；JSONL replay 可重建 |
-| 事件与持久化分离 | 流式 UI 不被落库阻塞；ACP update 可增量 |
-| ACP 权限映射 | `AllowOnce/AlwaysAllow/DenyOnce/AlwaysDeny` 的不升级映射 |
-| MCP lease/namespace 命名 | `ext__tool`、冲突消歧、schema 归一化的经验 |
+| Ordered operation pipeline | Approval, compaction, budget, and retries each have a slot; order is policy |
+| Effect as the only write channel | Runtime decoupled from storage; JSONL replay can rebuild |
+| Events separated from persistence | Streaming UI is not blocked by persistence; ACP updates can be incremental |
+| ACP permission mapping | Non-escalating mapping of `AllowOnce/AlwaysAllow/DenyOnce/AlwaysDeny` |
+| MCP lease/namespace naming | Lessons from `ext__tool`, conflict disambiguation, schema normalization |
 
-**不借**
+**Do not borrow**
 
-| 东西 | 原因 |
+| Thing | Reason |
 | --- | --- |
-| `SessionManager`（SQLite） | Nils 要 JSONL 事件日志与自己的 session 模型 |
-| `PermissionManager`/`permission.yaml` | 单用户全局；Nils 要 per-session mount 能力 + broker |
-| platform extensions/`ExtensionManager` | 产品层策略；Nils 的工具体系不同 |
-| `AcpServer` 实现 | 可以重写一个更小的；只借协议与权限映射 |
-| config/recipe/scheduler | v0 非目标 |
+| `SessionManager` (SQLite) | Nils wants a JSONL event log and its own session model |
+| `PermissionManager`/`permission.yaml` | Single global user setting; Nils needs per-session mount capabilities + a broker |
+| Platform extensions/`ExtensionManager` | Product-layer policy; Nils's tool system is different |
+| `AcpServer` implementation | A smaller one can be rewritten; borrow only the protocol and permission mapping |
+| config/recipe/scheduler | Non-goal for v0 |
 
 ---
 
-## 6. 对 Nils 的硬约束（由本决策导出）
+## 6. Hard constraints on Nils (derived from this decision)
 
-1. 不写 `use goose::...`；只写 `oi_kit_*` 与 `agent_client_protocol`。
-2. 不复制 goose 的 SQLite schema；会话用 JSONL 事件日志。
-3. 不把 FUSE/沙箱做成 agent 进程内模块；`nilsd` 是独立 supervisor。
-4. 不把审批当边界；v0 没沙箱这件事必须在 README/doctor/TUI 里说清楚。
-5. oi-kit 用精确 pin，升级单独开 PR；不跟 goose 主分支漂移。
+1. Never write `use goose::...`; only `oi_kit_*` and `agent_client_protocol`.
+2. Do not copy goose's SQLite schema; sessions use a JSONL event log.
+3. Do not make FUSE/sandbox a module inside the agent process; `nilsd` is an independent supervisor.
+4. Do not treat approval as a boundary; the fact that v0 has no sandbox must be explicit in README/doctor/TUI.
+5. Pin oi-kit exactly and upgrade in a separate PR; do not drift with goose's main branch.
 
 ---
 
-## 7. 参考
+## 7. References
 
-- [环境即命名空间](0002-environment-as-namespace.md)
-- [v0 bootstrap 决策](0003-nils-bootstrap-decisions.md)
+- [Environment as a namespace](0002-environment-as-namespace.md)
+- [v0 bootstrap decisions](0003-nils-bootstrap-decisions.md)

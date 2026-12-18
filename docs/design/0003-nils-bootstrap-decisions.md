@@ -1,39 +1,39 @@
 # Nils v0 bootstrap decisions
 
-> 决策快照。改决定时请同步本文件与对应模块。
+> Decision snapshot. When a decision changes, update this file and the affected module together.
 
-## 1. 决定表
+## 1. Decision table
 
-| # | 决定 | 落地位置 |
+| # | Decision | Where it lands |
 | --- | --- | --- |
-| D1 | 旧 goose `main` 归档为 `archive/goose-1.64`；`main` 是 orphan 的 Nils workspace | 分支/tag |
-| D2 | oi-kit 用 crates.io `0.1.0-alpha.16`，精确 pin，不 vendoring | workspace 依赖 |
-| D3 | daemon + ACP 优先；TUI 是 v0 内最小客户端 | `nils-acp`/`nilsd`/`nils-tui` |
-| D4 | URL/VFS 优先；FUSE 是 v0 核心，沙箱后置 | `nils-vfs` |
-| D5 | 每用户一个 `nilsd`；loopback HTTP/WS ACP + 随机端口 + bearer token；`nils acp` stdio 内嵌 core | `nilsd`/`nils-acp` |
-| D6 | 每会话一个 FUSE 挂载点 | `nils-vfs::fuse` |
-| D7 | FUSE 整体 rw；`/work` `/mem` rw，`/res` `/help` ro | mount 策略 |
-| D8 | `/res` v0 接 MCP resources + web 抓取，只读 | `nils-vfs::res` |
-| D9 | namespace 实时生效；`ns` 带 generation；变更写 JSONL | `MountTable` |
-| D10 | 无 FUSE 降级为工具级 VFS；UI 标 degraded | `Mode::{Fuse,Vfs}` |
-| D11 | Linux-only v0；`fuser 0.20` | `cfg(target_os = "linux")` |
-| D12 | JSONL 事件日志；无数据库 | `nils-core::store` |
-| D13 | 接 oi-kit 自动压缩（in-band，阈值 0.8） | `CompactionOperation` |
-| D14 | 默认 `ask`：读自动，write/edit/shell/mount 询问 | `NilsToolApproval` |
-| D15 | `nils`/`nils run` 自动拉起 `nilsd` | `nils-cli` |
+| D1 | The old goose `main` is archived as `archive/goose-1.64`; `main` is an orphan Nils workspace | branches/tags |
+| D2 | Use crates.io `0.1.0-alpha.16` for oi-kit, exact pin, no vendoring | workspace dependencies |
+| D3 | Daemon + ACP first; the TUI is the minimal client within v0 | `nils-acp`/`nilsd`/`nils-tui` |
+| D4 | URL/VFS first; FUSE is v0 core, sandbox later | `nils-vfs` |
+| D5 | One `nilsd` per user; loopback HTTP/WS ACP + random port + bearer token; `nils acp` embeds core over stdio | `nilsd`/`nils-acp` |
+| D6 | One FUSE mount per session | `nils-vfs::fuse` |
+| D7 | FUSE is rw overall; `/work` `/mem` rw, `/res` `/help` ro | mount policy |
+| D8 | `/res` serves MCP resources + web fetches in v0, read-only | `nils-vfs::res` |
+| D9 | Namespace takes effect live; `ns` carries generation; changes are written to JSONL | `MountTable` |
+| D10 | Without FUSE, fall back to tool-level VFS; UI marks degraded | `Mode::{Fuse,Vfs}` |
+| D11 | Linux-only v0; `fuser 0.20` | `cfg(target_os = "linux")` |
+| D12 | JSONL event log; no database | `nils-core::store` |
+| D13 | Use oi-kit auto-compaction (in-band, threshold 0.8) | `CompactionOperation` |
+| D14 | Default `ask`: reads automatic, write/edit/shell/mount ask | `NilsToolApproval` |
+| D15 | `nils`/`nils run` start `nilsd` automatically | `nils-cli` |
 | D16 | `clap` + `ratatui 0.30` + `crossterm 0.29` | CLI/TUI |
-| D17 | 注释纯英文；README 中英双语；Apache-2.0 | 全仓 |
+| D17 | English-only comments and documentation; Apache-2.0 | whole repository |
 
-## 2. 分支
+## 2. Branches
 
-`archive/goose-1.64` 保存旧 goose 仓库；`main` 是 Nils workspace。不要在新 main 上 cherry-pick goose 代码。
+`archive/goose-1.64` holds the old goose repository; `main` is the Nils workspace. Do not cherry-pick goose code onto the new main.
 
 ## 3. Workspace
 
 ```text
 crates/nils-core    session, machine, provider, approval, tools, JSONL
 crates/nils-vfs     path/URL, mount, providers, FUSE
-crates/nils-tools   工具 crate（v0 为空，工具在 nils-core）
+crates/nils-tools   tool crate (empty in v0; tools live in nils-core)
 crates/nils-acp     ACP Agent, HTTP/WS, stdio, nils/* schema
 crates/nils-tui     ratatui client
 crates/nils-cli     bins: nils, nilsd
@@ -56,13 +56,13 @@ crossterm = "0.29"
 clap = "4"
 ```
 
-## 5. v0 非目标
+## 5. v0 non-goals
 
-沙箱（seccomp/landlock/bwrap）、子代理、scheduler、recipe、skills/hooks/plugins、MCP tool 调用（只读 resource 除外）、桌面、多租户、bindings、本地推理、macOS/Windows 承诺、markdown 富渲染。
+Sandbox (seccomp/landlock/bwrap), subagents, scheduler, recipes, skills/hooks/plugins, MCP tool calls (except read-only resources), desktop, multi-tenancy, bindings, local inference, macOS/Windows promises, rich markdown rendering.
 
-## 6. 怎么改决定
+## 6. How to change a decision
 
-- D2/D5/D11 改依赖/传输：先改 `Cargo.toml` 与 `nils-acp`；不动 core 的 `Effect` 契约。
-- D6/D7/D9 改挂载：只改 `nils-vfs` 的 `MountTable` 与 `fuse` 可见性策略；工具接口不变。
-- D12 换存储：替换 `NilsStore` 的 `SessionLoader/EffectHandler` 实现；事件 schema 不变。
-- D14 改审批：`NilsToolApproval` + config `[approval] mode`；不触碰 FUSE。
+- D2/D5/D11 (dependencies/transport): change `Cargo.toml` and `nils-acp` first; do not touch core's `Effect` contract.
+- D6/D7/D9 (mounts): change only `nils-vfs`'s `MountTable` and the `fuse` visibility policy; the tool interface stays.
+- D12 (storage): replace `NilsStore`'s `SessionLoader/EffectHandler` implementations; the event schema stays.
+- D14 (approval): `NilsToolApproval` + config `[approval] mode`; never touch FUSE.

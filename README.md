@@ -1,7 +1,5 @@
 # Nils
 
-English | [简体中文](README.zh.md)
-
 A coding-agent harness built on [oi-kit](https://crates.io/crates/oi-kit-agent).
 
 > Status: v0 is usable (daemon + ACP + FUSE namespace + minimal TUI). There is still no sandbox; do not treat it as multi-tenant isolation.

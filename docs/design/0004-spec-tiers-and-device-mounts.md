@@ -1,93 +1,93 @@
-# 为什么是 spec、分级、设备挂载
+# Why specs, tiers, and device mounts
 
-> 设计动机记录。服务于 `crates/nils-vfs` 的 scheme spec、`crates/nils-core` 的审批分级与工具扩展，以及 `/proc` 设备挂载；与 [0002-environment-as-namespace.md](0002-environment-as-namespace.md)、[0003-nils-bootstrap-decisions.md](0003-nils-bootstrap-decisions.md) 一起构成现状说明。
+> Design motivation record. It serves the scheme spec in `crates/nils-vfs`, the approval tiers and tool extensions in `crates/nils-core`, and `/proc` device mounts; together with [0002-environment-as-namespace.md](0002-environment-as-namespace.md) and [0003-nils-bootstrap-decisions.md](0003-nils-bootstrap-decisions.md) it documents the current state.
 
-## 一句话
+## In one sentence
 
-**让「一个挂载点是什么」成为可读数据，而不是散落在工具、FUSE、审批三处的字符串判断；让控制面（作业、取消、审批）走类型的动词，而不是伪装成文件。**
+**Make "what a mount point is" readable data instead of string checks scattered across tools, FUSE, and approval; make the control plane (jobs, cancellation, approval) typed verbs rather than pretend files.**
 
-## 1. 问题：同一事实被三处各自猜
+## 1. Problem: one fact guessed in three places
 
-v0 早期的事实是分散的：`/help`、`/res` 只读这件事，分别写在 `fuse.rs` 的路径前缀判断里、`tools.rs` 的挂载白名单里、裁决层对工具名的名单里。三处一旦不同步，就会出现「FUSE 允许写、工具拒绝」或者「审批放行、provider 报错」这类自相矛盾。
+In early v0 the facts were scattered: the read-only-ness of `/help` and `/res` was written separately as path-prefix checks in `fuse.rs`, as a mount allowlist in `tools.rs`, and as a tool-name list in the decision layer. Once the three drifted, contradictions appeared such as "FUSE allows the write but the tool refuses it" or "approval lets it through but the provider errors".
 
-更根本的问题是：**能写不能写、可不可变、属于哪类作用域，本来是一个挂载点的属性**，却每次都被重新推断。
+The more fundamental problem: **writability, immutability, and scope class are properties of a mount point**, yet they were re-inferred every time.
 
-## 2. 决定：spec 是事实源
+## 2. Decision: the spec is the source of truth
 
-`Spec` 把挂载点的事实收敛成四个字段：
+`Spec` collapses a mount point's facts into four fields:
 
-| 字段 | 回答的问题 | 消费方 |
+| Field | Question it answers | Consumers |
 | --- | --- | --- |
-| `backing` | 内容是文件、渲染、远端，还是会话内控制面 | FUSE 属性、工具路由 |
-| `immutable` | 内容是否可按 URL 覆写 | 写拒绝、FUSE 权限位 |
-| `scope` | 变更落在工作区、沙箱，还是协作面 | 未来的 plan/沙箱闸门 |
-| `policy` | 该挂载是否可写 | `MountTable` 的读写门 |
+| `backing` | Is the content files, rendering, remote, or an in-session control plane? | FUSE attributes, tool routing |
+| `immutable` | Can the content be overwritten by URL? | write refusal, FUSE permission bits |
+| `scope` | Does a change land in the workspace, a sandbox, or a collaboration surface? | future plan/sandbox gates |
+| `policy` | Is this mount writable? | `MountTable`'s read/write gate |
 
-`MountTable` 只在 `resolve()` 之后把 `Spec` 交给上层；FUSE 的权限位、`write`/`mkdir`/`remove` 的拒绝、ACP `ns` 的输出都读同一个 `Spec`。路径前缀判断被删除，因为前缀是名字的巧合，spec 才是语义。
+`MountTable` hands the `Spec` upward only after `resolve()`; FUSE permission bits, `write`/`mkdir`/`remove` refusals, and ACP `ns` output all read the same `Spec`. Path-prefix checks were deleted, because a prefix is a coincidence of naming while a spec is semantics.
 
-`scope` 目前只是元数据，不提供隔离——这一点必须说清，否则会被误读成沙箱已经存在。
+`scope` is metadata only for now and provides no isolation - that must be said plainly, or it will be misread as an existing sandbox.
 
-## 3. 决定：审批分级，而不是二元开关
+## 3. Decision: approval tiers, not a binary switch
 
-原先只有 `ask`/`auto`：要么全问，要么全不问。这迫使每一次读文件都消耗一次确认，也迫使 CI 里把写入一起放行。
+Previously there was only `ask`/`auto`: ask everything or ask nothing. That forced a confirmation for every file read, and forced CI to allow writes too.
 
-分级把「风险」拆成三档，并按挂载与工具归类：
+Tiers split "risk" into three levels, classified by mount and tool:
 
-- `read`：`read`/`ls`/`grep`/`glob`/`help`（`ns` 同类）——默认放行。
-- `write`：`write`/`edit`——默认询问。
-- `exec`：`shell`——默认询问。
+- `read`: `read`/`ls`/`grep`/`glob`/`help` (`ns` in the same class) - allowed by default.
+- `write`: `write`/`edit` - ask by default.
+- `exec`: `shell` - ask by default.
 
-配置是显式矩阵（`allow`/`ask`/`deny`），`auto` 只跳过询问，**不覆盖显式 `deny`**；对只读挂载的写入在询问之前就被拒绝，因为那不是「要不要」的问题，而是「能不能」的问题。审批是选择，不是边界——这条 v0 的红线没有变。
+The configuration is an explicit matrix (`allow`/`ask`/`deny`); `auto` only skips asking and **does not override an explicit `deny`**; writes to read-only mounts are refused before asking, because the question is "can it", not "should it". Approval is a choice, not a boundary - that v0 red line is unchanged.
 
-## 4. 决定：选择器在读取层，不在文件名里
+## 4. Decision: selectors in the read layer, not in filenames
 
-把 `:raw`、`:1-50` 之类的尾巴塞进路径，会让「文件名里恰好有冒号」变成不可判定，也会让写工具拿到一个它没被裁决过的句柄。所以选择器是 `read` 的**一个独立参数**：先按选择器截取，再套 `offset`/`limit`。协议面没有变化，误用面最小。
+Putting tails like `:raw` or `:1-50` into the path makes "this filename happens to contain a colon" undecidable, and hands write tools a handle they were never adjudicated for. So a selector is a **separate argument** of `read`: slice by selector first, then apply `offset`/`limit`. The protocol surface does not change, and the misuse surface is minimal.
 
-## 5. 决定：自描述的挂载点
+## 5. Decision: self-describing mount points
 
-`/help` 若靠硬编码字符串，新增文档就要改代码；`Provider::enumerate` 让挂载点自己回答「我有哪些叶子」，`MountTable::enumerate` 把叶子限定成完整路径，`help` 工具再把它们连同首行摘要列出来。这样「发现能力」这件事回到 provider 手里，而不是藏在工具里的一张清单。
+If `/help` relies on hard-coded strings, adding a document means changing code; `Provider::enumerate` lets each mount point answer "which leaves do I have", `MountTable::enumerate` constrains leaves to full paths, and the `help` tool lists them with a first-line summary. Discovery thus returns to the provider instead of hiding in a list inside a tool.
 
-## 6. 决定：errno 从错误类型来
+## 6. Decision: errno comes from the error type
 
-FUSE 的对外契约是 `errno`。把 `VfsError` 显式映射成 `EROFS`/`EACCES`/`ENOENT`/`ENOTDIR`/`EINVAL`/`EIO`，比「一律 `EIO`」更能让调用方判断下一步。有一个刻意的例外：`lookup`/`getattr` 仍把未知错误折成 `ENOENT`，因为本地 provider 把「文件不存在」表达为 `Io`，若照映射走 `EIO`，`O_CREAT` 路径会被破坏——这个偏差在代码里写明了理由。
+FUSE's external contract is `errno`. Mapping `VfsError` explicitly to `EROFS`/`EACCES`/`ENOENT`/`ENOTDIR`/`EINVAL`/`EIO` tells the caller more about the next step than "always `EIO`". There is one deliberate exception: `lookup`/`getattr` still fold unknown errors into `ENOENT`, because the local provider expresses "file not found" as `Io`, and following the mapping to `EIO` would break the `O_CREAT` path - the code documents the reason for this deviation.
 
-## 7. 决定：`edit` 是工具，不是 URL 语法
+## 7. Decision: `edit` is a tool, not URL syntax
 
-编辑需要三件事同时成立：目标可写、旧串唯一（或显式 `replace_all`）、结果可再读。做成 typed tool 之后，审批、只读挂载拒绝、以及「改完再读」都能被同一套机制验证；做成 URL 语法则会把控制面混进数据面。
+Editing requires three things at once: a writable target, a unique old string (or an explicit `replace_all`), and a re-readable result. As a typed tool, approval, read-only mount refusal, and "read after edit" can all be verified by the same machinery; as URL syntax it would mix the control plane into the data plane.
 
-## 8. 决定：远端写回是显式偏离，不是默认
+## 8. Decision: remote write-back is an explicit deviation, not the default
 
-`/res` 原本只读（D7）。远端文本要能改，只有两条路：把内容复制到 `/work` 再改，或者让 provider 真的写回去。选择后者，但把偏离写清楚：
+`/res` was originally read-only (D7). To change remote text there are only two roads: copy the content into `/work` and edit there, or let the provider really write back. We chose the latter, but documented the deviation:
 
-- `/res/web` 走 HTTP `PUT`，非 2xx 与 `405/501` 给出「请复制到 `/work`」的下一步；
-- `/res/mcp` 没有写 API，provider 层直接拒绝并给出同样的下一步；
-- 写目标的 host 在校验**解析后**的 URL 上重做一次，堵掉 userinfo 或重定向绕过。
+- `/res/web` uses HTTP `PUT`; non-2xx and `405/501` give the next step "copy to `/work` instead";
+- `/res/mcp` has no write API, so the provider layer refuses outright with the same next step;
+- The write target's host is re-validated on the **resolved** URL, closing userinfo and redirect bypasses.
 
-这不是把只读挂载变成可写挂载，而是把「哪些远端资源可以被信任地写回」交还给 provider 判断。
+This does not turn a read-only mount into a writable one; it returns the judgment of "which remote resources can be trusted with a write-back" to the provider.
 
-## 9. 决定：`/proc` 是设备，不是目录树
+## 9. Decision: `/proc` is a device, not a directory tree
 
-长跑命令需要一个可以被观察、被取消的句柄。把它做成 `/proc/<id>/{status,stdout,stderr,kill}`：
+A long-running command needs a handle that can be observed and cancelled. Make it `/proc/<id>/{status,stdout,stderr,kill}`:
 
-- 读是观察，写 `kill` 是唯一的控制动词；读 `kill` 明确报「只写」；
-- 作业注册表属于会话，`/proc` 因此属于会话；
-- `shell` 的 `background: true` 只是「起一个作业」的语法糖，真正的接口是 `/proc`。
+- reading is observation; writing `kill` is the only control verb; reading `kill` explicitly reports "write-only";
+- the job registry belongs to the session, so `/proc` belongs to the session;
+- `shell`'s `background: true` is just sugar for "start a job"; the real interface is `/proc`.
 
-已知限制：托管作业继承 daemon 环境，而不是前台 shell 过滤后的环境——因为注册表没有注入 cwd/env 的入口。
+Known limitation: managed jobs inherit the daemon environment rather than the foreground shell's filtered environment, because the registry has no entry point for injecting cwd/env.
 
-## 10. 不做什么
+## 10. What not to do
 
-- 不把 spec 的 `scope` 当成沙箱；它只是给未来的闸门留位置。
-- 不新增 scheme 前缀，不引入单斜杠别名或 URL 内 glob——寻址面越大，误判越多。
-- 不把每个工具都挂成文件；数据面走文件，控制面走 typed tool。
-- 不在 v0 引入 plan 模式或策略矩阵的自动推导。
+- Do not treat the spec's `scope` as a sandbox; it only reserves a place for future gates.
+- Do not add scheme prefixes, single-slash aliases, or globs inside URLs - the bigger the addressing surface, the more misjudgments.
+- Do not mount every tool as a file; the data plane goes through files, the control plane through typed tools.
+- Do not introduce plan mode or automatic derivation of the policy matrix in v0.
 
-## 11. 验收问题
+## 11. Acceptance questions
 
-1. 读 `Spec` 能否回答「这个挂载能不能写、属于哪类作用域」而不看调用方？
-2. FUSE 的权限位与工具的拒绝是否来自同一处？
-3. 显式 `deny` 是否在 `auto` 下仍然生效？
-4. 选择器是否永远不进路径？（即同名文件不会被选择器语法劫持）
-5. `help` 的叶子是否由 provider 自述，而不是工具里的一张清单？
-6. 远端写回的失败是否都带「下一步」？
-7. `/proc` 的控制动词是否只有写 `kill`，且读 `kill` 不产生副作用？
+1. Can reading a `Spec` answer "is this mount writable, what scope is it" without looking at the caller?
+2. Do FUSE permission bits and tool refusals come from the same place?
+3. Does an explicit `deny` still hold under `auto`?
+4. Does a selector never enter a path? (i.e. a file with the same name is never hijacked by selector syntax)
+5. Are `help` leaves self-reported by providers rather than a list inside a tool?
+6. Do all remote write-back failures carry a "next step"?
+7. Is writing `kill` the only control verb of `/proc`, and does reading `kill` have no side effects?
