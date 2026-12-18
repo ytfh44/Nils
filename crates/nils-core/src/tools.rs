@@ -36,7 +36,8 @@ fn definitions() -> Vec<Tool> {
                 "properties": {
                     "path": {"type": "string"},
                     "offset": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 1}
+                    "limit": {"type": "integer", "minimum": 1},
+                    "selector": {"type": "string"}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -199,8 +200,39 @@ async fn read(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorD
     })?;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
-    let body = text
-        .lines()
+    let selector_str = args
+        .get("selector")
+        .and_then(Value::as_str)
+        .unwrap_or("raw");
+    let selector = crate::selector::parse_selector(selector_str).map_err(|error| {
+        ErrorData::invalid_params(error.to_string(), None)
+    })?;
+    let all_lines: Vec<&str> = text.lines().collect();
+    let selected: Vec<&str> = match selector {
+        crate::selector::Selector::Raw => all_lines,
+        crate::selector::Selector::None => Vec::new(),
+        crate::selector::Selector::Tail { n } => {
+            let start = all_lines.len().saturating_sub(n);
+            all_lines[start..].to_vec()
+        }
+        crate::selector::Selector::Lines { start, end } => {
+            let start = start.unwrap_or(1);
+            let end = end.unwrap_or(all_lines.len());
+            if all_lines.is_empty() {
+                Vec::new()
+            } else {
+                let start_idx = start.saturating_sub(1).min(all_lines.len());
+                let end_idx = end.min(all_lines.len());
+                if start_idx >= end_idx {
+                    Vec::new()
+                } else {
+                    all_lines[start_idx..end_idx].to_vec()
+                }
+            }
+        }
+    };
+    let body = selected
+        .into_iter()
         .skip(offset)
         .take(limit)
         .collect::<Vec<_>>()
