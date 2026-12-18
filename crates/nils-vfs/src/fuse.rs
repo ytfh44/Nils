@@ -585,6 +585,53 @@ mod tests {
     use super::*;
     use crate::MountTable;
 
+    #[test]
+    fn errno_read_only_is_erofs() {
+        let error = VfsError::ReadOnly {
+            path: "mem://note".to_string(),
+        };
+        assert_eq!(errno(&error), Errno::EROFS);
+    }
+
+    #[test]
+    fn errno_not_found_is_enoent() {
+        let error = VfsError::NotFound {
+            path: "work/missing.txt".to_string(),
+        };
+        assert_eq!(errno(&error), Errno::ENOENT);
+    }
+
+    #[test]
+    fn errno_not_directory_is_enotdir() {
+        let error = VfsError::NotDirectory {
+            path: "work/seed.txt/nested".to_string(),
+        };
+        assert_eq!(errno(&error), Errno::ENOTDIR);
+    }
+
+    #[test]
+    fn errno_escape_is_eacces() {
+        let error = VfsError::Escape {
+            path: "../outside".to_string(),
+        };
+        assert_eq!(errno(&error), Errno::EACCES);
+    }
+
+    #[test]
+    fn errno_unknown_scheme_is_einval() {
+        let error = VfsError::UnknownScheme {
+            scheme: "ftp".to_string(),
+            known: vec!["mem".to_string(), "work".to_string()],
+        };
+        assert_eq!(errno(&error), Errno::EINVAL);
+    }
+
+    #[test]
+    fn errno_io_is_eio() {
+        let error = VfsError::Io("disk on fire".to_string());
+        assert_eq!(errno(&error), Errno::EIO);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn fuse_round_trip() {
         if !std::path::Path::new("/dev/fuse").exists() {
