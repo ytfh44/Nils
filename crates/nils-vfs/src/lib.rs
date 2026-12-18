@@ -169,6 +169,10 @@ pub trait Provider: Send + Sync {
             policy: Policy::ReadWrite,
         }
     }
+    fn enumerate(&self) -> Option<Vec<(String, String)>> {
+        None
+    }
+
     async fn list(&self, path: &str) -> Result<Vec<Entry>, VfsError>;
     async fn read(&self, path: &str) -> Result<ReadResult, VfsError>;
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<WriteResult, VfsError>;
