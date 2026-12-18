@@ -20,7 +20,7 @@ use oi_kit_provider_types::model::ModelConfig;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::NilsToolApproval;
-use crate::config::ApprovalMode;
+use crate::config::{ApprovalMatrix, ApprovalMode};
 use crate::effect::NilsEffect;
 use crate::estimator::CharEstimator;
 use crate::prompt;
@@ -49,12 +49,13 @@ pub fn build_machine(
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
     mode: ApprovalMode,
+    matrix: ApprovalMatrix,
     max_turns: u32,
     context_limit: usize,
     cancel: CancellationToken,
 ) -> StateMachine<'static, NilsSession, NilsEffect> {
     let approval: Arc<dyn oi_kit_agent::tool_approval::ToolApproval<NilsSession>> =
-        Arc::new(NilsToolApproval::new(mode));
+        Arc::new(NilsToolApproval::new(mode, matrix));
     let tools = ToolOperation::<NilsSession>::new().with_provider(Arc::new(NilsToolProvider));
     let compaction = CompactionOperation::new(
         Arc::new(ProviderModel::new(provider.clone(), model_config.clone())),

@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ApprovalMode, NilsConfig, state_dir};
+use crate::config::{ApprovalMatrix, ApprovalMode, NilsConfig, state_dir};
 use crate::machine::build_machine;
 use crate::provider::build_provider;
 use crate::session::NilsSession;
@@ -41,6 +41,7 @@ pub struct NilsAgent {
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
     mode: ApprovalMode,
+    matrix: ApprovalMatrix,
     max_turns: u32,
 }
 
@@ -50,6 +51,7 @@ impl NilsAgent {
         provider: Arc<dyn Provider>,
         model_config: ModelConfig,
         mode: ApprovalMode,
+        matrix: ApprovalMatrix,
         max_turns: u32,
     ) -> Self {
         Self {
@@ -57,6 +59,7 @@ impl NilsAgent {
             provider,
             model_config,
             mode,
+            matrix,
             max_turns,
         }
     }
@@ -75,6 +78,7 @@ impl NilsAgent {
             provider,
             model_config,
             config.approval.mode,
+            config.approval.matrix.clone(),
             config.max_turns(),
         ))
     }
@@ -151,6 +155,7 @@ impl NilsAgent {
             self.provider.clone(),
             self.model_config.clone(),
             self.mode,
+            self.matrix.clone(),
             self.max_turns,
             context_limit,
             cancel.clone(),

@@ -108,6 +108,7 @@ mod tests {
             Arc::new(MockProvider),
             ModelConfig::new("mock"),
             ApprovalMode::Auto,
+            nils_core::ApprovalMatrix::default(),
             4,
         ));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
