@@ -1,6 +1,6 @@
 # 环境即命名空间：URI 做名词，Unix 做动词
 
-> 设计理念记录。服务于 Nils v0 的 FUSE/mount 决策；与 `notes/0001-why-not-fork-goose.md` 一起构成架构前提。
+> 设计理念记录。服务于 Nils v0 的 FUSE/mount 决策；与 [0001-why-not-fork-goose.md](0001-why-not-fork-goose.md) 一起构成架构前提。
 
 ## 一句话
 
@@ -74,18 +74,15 @@ Plan 9 的 namespace 本来就是可变的；冻结是产品层的保守选择�
 
 ### 5.1 oh-my-pi：URL 路由器 + 虚拟文件系统
 
-- `InternalUrlRouter`：进程级 scheme handler 注册表；handler 无状态，per-session 状态走 `ResolveContext`/`WriteContext`。
-- `SchemeSpec`：声明 backing、selectors、read/write tier；工具不 `if scheme == ...`，只问 router。
-- `InternalUrlFilesystem`：把 router 适配成 shell 的文件系统；`scheme://` 路径经它解析；文件型 scheme 返回 native redirect，其它是只读虚拟文件；可写 scheme 用 sink 句柄，close 时提交。
-- 工具即文件：`tools/<name>` 是可执行 Bash 脚本，`--help` 出 schema；资源/技能是普通文件。
+进程级 scheme 路由把 `scheme://` 路径适配成 shell 的文件系统：文件型 scheme 返回 native redirect，其它是只读虚拟文件，可写 scheme 在 close 时提交；工具本身就是可执行文件。
 
 它证明了“URI 名词 + Unix 动词”可以落在一个 agent 里；也暴露了协议动物园、假文件语义、eager discovery 的代价。
 
 ### 5.2 mcpfs：只读 FUSE 投影
 
-- MCP server 的 resources/skills/tools 投影成只读 FUSE 目录；工具是脚本；资源 URI 用百分号/`~` 编码，原 URI 放 xattr。
-- 优点：边界清楚（只读挂载）、命名规则严谨、工具可组合。
-- 代价：只读、eager catalog 拖启动、无写语义、非 Linux 不可用、任何能执行挂载脚本的进程都拿到 backend 凭据。
+把 MCP server 的 resources/skills/tools 投影成只读 FUSE 目录；资源 URI 编码后放 xattr。
+
+优点：边界清楚（只读挂载）、命名规则严谨、工具可组合。代价：只读、eager catalog 拖启动、无写语义、非 Linux 不可用、任何能执行挂载脚本的进程都拿到 backend 凭据。
 
 ---
 
@@ -96,13 +93,13 @@ Plan 9 的 namespace 本来就是可变的；冻结是产品层的保守选择�
   work/    -> local://  (session workspace, Rw)
   mem/     -> mem://    (session KV, Rw)
   res/
-    mcp/<server>/... -> 只读 resources
-    web/<...>        -> 只读 HTTP(S) 抓取
+    mcp/<server>/... -> resources（provider 层拒绝写）
+    web/<...>        -> HTTP(S)，可写回
   help/    -> 生成的工具/scheme 文档 (Ro)
 ```
 
 - **FUSE 是投影**，不是事实源；`MountTable` 是事实源。FUSE lookup/readdir 每次读表（TTL 0）。
-- **FUSE 整体 rw，按子树策略**：`/work`、`/mem` 可写；`/res`、`/help` 只读；FUSE 层用 `EROFS` 拒绝。
+- **按挂载点策略**：`/work`、`/mem`、`/res` 可写，`/help` 只读；`/res` 可写是对 D7 的有意偏离（见 [0004](0004-spec-tiers-and-device-mounts.md) §8）。
 - **无 FUSE 降级**：`Mode::Vfs`，工具仍接受 URL，shell 用宿主 workspace；TUI/doctor 显示 degraded。
 - **v0 无沙箱**：这是明确取舍。审批是“选择”，不是“边界”；README/doctor 必须说清楚。
 - **v1 的边界**：`nilsd` 作为 supervisor，在 exec 前装 seccomp/landlock/netns/cgroup；agent 在边界内自由；扩权走 broker。
@@ -136,7 +133,4 @@ Plan 9 的 namespace 本来就是可变的；冻结是产品层的保守选择�
 ## 9. 参考
 
 - Plan 9：`intro(3)`、`bind(2)`、`mount(2)`、9P 协议；namespace 是 per-process。
-- omp：`packages/coding-agent/src/internal-urls/{router,types,url-filesystem}.ts`；README 的 “Sixteen internal schemes”。
-- mcpfs：README 的 FUSE/virtio-fs、naming、tool invocation ABI。
-- goose：`notes/goose-agent-deep-dive.md` 中 tools/ACP/session 章节（反例证据）。
-
+- 本仓：[0001](0001-why-not-fork-goose.md)、[0003](0003-nils-bootstrap-decisions.md)、[0004](0004-spec-tiers-and-device-mounts.md)。

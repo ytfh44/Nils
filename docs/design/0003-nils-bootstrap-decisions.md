@@ -1,13 +1,12 @@
 # Nils v0 bootstrap decisions
 
-> 决策快照。旧 `main` = goose 1.64.0，commit `1d70427b01325493cdbd074a3c1bb4a9e8ac3a24`。
-> 这些决定已用于 `archive/goose-1.64` 之后的 orphan `main`；改决定时请同步本文件与对应模块。
+> 决策快照。改决定时请同步本文件与对应模块。
 
 ## 1. 决定表
 
 | # | 决定 | 落地位置 |
 | --- | --- | --- |
-| D1 | goose `main` 改名 `archive/goose-1.64`，打 tag `goose-1.64-archive`，推送；orphan `main` 承载 Nils，force-push 替换 origin/main | 分支/tag |
+| D1 | 旧 goose `main` 归档为 `archive/goose-1.64`；`main` 是 orphan 的 Nils workspace | 分支/tag |
 | D2 | oi-kit 用 crates.io `0.1.0-alpha.16`，精确 pin，不 vendoring | workspace 依赖 |
 | D3 | daemon + ACP 优先；TUI 是 v0 内最小客户端 | `nils-acp`/`nilsd`/`nils-tui` |
 | D4 | URL/VFS 优先；FUSE 是 v0 核心，沙箱后置 | `nils-vfs` |
@@ -25,23 +24,16 @@
 | D16 | `clap` + `ratatui 0.30` + `crossterm 0.29` | CLI/TUI |
 | D17 | 注释纯英文；README 中英双语；Apache-2.0 | 全仓 |
 
-## 2. 分支与回退
+## 2. 分支
 
-```text
-archive/goose-1.64   <- 旧 main；完整 goose + notes + tag
-main                 <- orphan；Nils workspace
-```
-
-- 旧 main SHA：`1d70427b01325493cdbd074a3c1bb4a9e8ac3a24`。
-- 回退：`git switch archive/goose-1.64`；不要在新 main 上 cherry-pick goose 代码。
-- notes 在 Nils 侧复制到 `docs/design/`，原文仍以 archive 为准。
+`archive/goose-1.64` 保存旧 goose 仓库；`main` 是 Nils workspace。不要在新 main 上 cherry-pick goose 代码。
 
 ## 3. Workspace
 
 ```text
-crates/nils-core    session, machine, provider, approval, JSONL
+crates/nils-core    session, machine, provider, approval, tools, JSONL
 crates/nils-vfs     path/URL, mount, providers, FUSE
-crates/nils-tools   read/write/edit/grep/glob/ls/shell/mount/ns/help
+crates/nils-tools   工具 crate（v0 为空，工具在 nils-core）
 crates/nils-acp     ACP Agent, HTTP/WS, stdio, nils/* schema
 crates/nils-tui     ratatui client
 crates/nils-cli     bins: nils, nilsd
@@ -74,4 +66,3 @@ clap = "4"
 - D6/D7/D9 改挂载：只改 `nils-vfs` 的 `MountTable` 与 `fuse` 可见性策略；工具接口不变。
 - D12 换存储：替换 `NilsStore` 的 `SessionLoader/EffectHandler` 实现；事件 schema 不变。
 - D14 改审批：`NilsToolApproval` + config `[approval] mode`；不触碰 FUSE。
-
