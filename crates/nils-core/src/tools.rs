@@ -453,3 +453,202 @@ fn help(session: &NilsSession) -> String {
          /help has generated documentation."
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "alpha\nbravo\ncharlie\ndelta\n";
+
+    struct TempWorkspace {
+        path: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+            let tag = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("nils-core-tools-test-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temporary workspace");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_session(workspace: &Path) -> NilsSession {
+        let mounts = Arc::new(nils_vfs::MountTable::new(workspace).expect("build mount table"));
+        NilsSession::new(
+            "tools-test",
+            workspace.to_path_buf(),
+            mounts,
+            "test-provider",
+            "test-model",
+            crate::config::ApprovalMode::Ask,
+        )
+    }
+
+    fn object(pairs: &[(&str, Value)]) -> JsonObject {
+        let mut object = JsonObject::new();
+        for (key, value) in pairs {
+            object.insert((*key).to_string(), value.clone());
+        }
+        object
+    }
+
+    async fn read_sample(content: &str, pairs: &[(&str, Value)]) -> Result<String, ErrorData> {
+        let workspace = TempWorkspace::new();
+        std::fs::write(workspace.path.join("sample.txt"), content).expect("write sample file");
+        let session = test_session(&workspace.path);
+        let mut pairs = pairs.to_vec();
+        pairs.push(("path", json!("/work/sample.txt")));
+        read(&session, &object(&pairs)).await
+    }
+
+    async fn read_selector(selector: &str) -> Result<String, ErrorData> {
+        read_sample(SAMPLE, &[("selector", json!(selector))]).await
+    }
+
+    #[tokio::test]
+    async fn raw_returns_entire_file() {
+        assert_eq!(
+            read_sample(SAMPLE, &[]).await.unwrap(),
+            "alpha\nbravo\ncharlie\ndelta"
+        );
+        assert_eq!(
+            read_selector("raw").await.unwrap(),
+            "alpha\nbravo\ncharlie\ndelta"
+        );
+    }
+
+    #[tokio::test]
+    async fn line_range_is_inclusive() {
+        assert_eq!(read_selector("2-3").await.unwrap(), "bravo\ncharlie");
+    }
+
+    #[tokio::test]
+    async fn open_ended_line_ranges() {
+        assert_eq!(read_selector("3-").await.unwrap(), "charlie\ndelta");
+        assert_eq!(read_selector("-2").await.unwrap(), "alpha\nbravo");
+    }
+
+    #[tokio::test]
+    async fn single_line_selector() {
+        assert_eq!(read_selector("3").await.unwrap(), "charlie");
+    }
+
+    #[tokio::test]
+    async fn ranges_are_clamped_to_the_file() {
+        assert_eq!(read_selector("3-99").await.unwrap(), "charlie\ndelta");
+        assert_eq!(read_selector("99-").await.unwrap(), "");
+        assert_eq!(read_selector("99-120").await.unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn tail_returns_last_lines() {
+        assert_eq!(read_selector("tail:2").await.unwrap(), "charlie\ndelta");
+        assert_eq!(
+            read_selector("tail:99").await.unwrap(),
+            "alpha\nbravo\ncharlie\ndelta"
+        );
+    }
+
+    #[tokio::test]
+    async fn none_returns_no_content() {
+        assert_eq!(read_selector("none").await.unwrap(), "");
+        assert_eq!(read_selector("").await.unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn offset_and_limit_slice_raw_selection() {
+        assert_eq!(
+            read_sample(SAMPLE, &[("offset", json!(1)), ("limit", json!(2))])
+                .await
+                .unwrap(),
+            "bravo\ncharlie"
+        );
+    }
+
+    #[tokio::test]
+    async fn offset_and_limit_apply_after_selector() {
+        assert_eq!(
+            read_sample(
+                SAMPLE,
+                &[
+                    ("selector", json!("2-4")),
+                    ("offset", json!(1)),
+                    ("limit", json!(2)),
+                ],
+            )
+            .await
+            .unwrap(),
+            "charlie\ndelta"
+        );
+    }
+
+    #[tokio::test]
+    async fn offset_and_limit_apply_after_tail() {
+        assert_eq!(
+            read_sample(
+                SAMPLE,
+                &[
+                    ("selector", json!("tail:3")),
+                    ("offset", json!(1)),
+                    ("limit", json!(1)),
+                ],
+            )
+            .await
+            .unwrap(),
+            "charlie"
+        );
+    }
+
+    #[tokio::test]
+    async fn offset_past_selection_returns_empty() {
+        assert_eq!(
+            read_sample(SAMPLE, &[("offset", json!(10))]).await.unwrap(),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_limit_returns_empty() {
+        assert_eq!(
+            read_sample(SAMPLE, &[("limit", json!(0))]).await.unwrap(),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_file_returns_empty_for_all_selectors() {
+        assert_eq!(read_sample("", &[]).await.unwrap(), "");
+        assert_eq!(
+            read_sample("", &[("selector", json!("1-3"))])
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            read_sample("", &[("selector", json!("tail:3"))])
+                .await
+                .unwrap(),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_selector_is_invalid_params() {
+        let error = read_selector("bogus").await.unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("invalid selector"), "{error:?}");
+    }
+}
