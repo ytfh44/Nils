@@ -97,10 +97,16 @@ impl State {
     }
 
     fn buffered_size(&self, path: &str) -> Option<usize> {
+        self.buffered_bytes(path).map(|bytes| bytes.len())
+    }
+
+    /// Bytes of an uncommitted write buffer for `path`, the newest content of a
+    /// file whose writing handle has not been released yet.
+    fn buffered_bytes(&self, path: &str) -> Option<Vec<u8>> {
         self.buffers
             .values()
             .find(|buffer| buffer.path == path)
-            .map(|buffer| buffer.data.len())
+            .map(|buffer| buffer.data.clone())
     }
 
     fn buffer(&mut self, path: &str, data: Vec<u8>) -> u64 {
@@ -331,6 +337,20 @@ impl Filesystem for NilsFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        // A `read` arriving through another handle sees the not-yet-committed
+        // bytes of a file some other handle is still writing. Serving the
+        // buffer keeps a write-then-read pair consistent with the file's
+        // content instead of reporting a file that does not exist yet.
+        if let Some(bytes) = self.state.lock().unwrap().buffered_bytes(&path) {
+            let start = offset as usize;
+            if start >= bytes.len() {
+                reply.data(&[]);
+            } else {
+                let end = (start + size as usize).min(bytes.len());
+                reply.data(&bytes[start..end]);
+            }
+            return;
+        }
         match self.runtime.block_on(self.table.read(&path)) {
             Ok(result) => {
                 let start = offset as usize;
@@ -411,17 +431,25 @@ impl Filesystem for NilsFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let buffer = self.state.lock().unwrap().buffers.remove(&fh.0);
-        if let Some(buffer) = buffer {
-            match self
-                .runtime
-                .block_on(self.table.write(&buffer.path, &buffer.data))
-            {
-                Ok(_) => reply.ok(),
-                Err(error) => reply.error(errno(&error)),
-            }
-        } else {
+        // Commit first, then drop the buffer: removing it before the write
+        // leaves a window in which the file exists in neither the table nor
+        // the buffer map, which a concurrent reader observes as `ENOENT`.
+        let snapshot = {
+            let state = self.state.lock().unwrap();
+            state
+                .buffers
+                .get(&fh.0)
+                .map(|buffer| (buffer.path.clone(), buffer.data.clone()))
+        };
+        let Some((path, data)) = snapshot else {
             reply.ok();
+            return;
+        };
+        let result = self.runtime.block_on(self.table.write(&path, &data));
+        self.state.lock().unwrap().buffers.remove(&fh.0);
+        match result {
+            Ok(_) => reply.ok(),
+            Err(error) => reply.error(errno(&error)),
         }
     }
 
@@ -688,6 +716,33 @@ mod tests {
             "hello"
         );
         std::fs::remove_file(mountpoint.join("work/dir/moved.txt")).unwrap();
+        drop(mount);
+    }
+
+    /// A file kept open for writing must stay readable through another handle:
+    /// its buffered bytes are the current content, not a missing file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_sees_a_file_that_is_still_open_for_writing() {
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        use std::io::Write as _;
+        let workspace = tempfile::tempdir().unwrap();
+        let table = Arc::new(MountTable::new(workspace.path()).unwrap());
+        let mountdir = tempfile::tempdir().unwrap();
+        let mountpoint = mountdir.path().join("mnt");
+        let Ok(mount) = FuseMount::mount(table, &mountpoint) else {
+            return;
+        };
+
+        let path = mountpoint.join("work/live.txt");
+        let mut open = std::fs::File::create(&path).unwrap();
+        open.write_all(b"buffered").unwrap();
+        open.flush().unwrap();
+        // Same process, different handle: read must serve the live buffer.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "buffered");
+        drop(open);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "buffered");
         drop(mount);
     }
 
