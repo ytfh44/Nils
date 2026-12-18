@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 nils-vfs = { path = "../nils-vfs" }
+nils-sandbox = { path = "../nils-sandbox" }
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true

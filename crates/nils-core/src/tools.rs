@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use crate::jobs::SpawnSpec;
 use crate::session::NilsSession;
 
+use nils_sandbox::SandboxPolicy;
+
 pub struct NilsToolProvider;
 
 fn schema(value: Value) -> Arc<JsonObject> {
@@ -110,7 +112,7 @@ fn definitions() -> Vec<Tool> {
         ),
         tool(
             "shell",
-            "Run a shell command in the workspace. No sandbox in v0; approval is required. Pass background=true to run it as a managed job readable at /proc/<id>.",
+            "Run a shell command in the workspace. Approval is required; the command's child is sandboxed (landlock + seccomp, D22) when the sandbox is enabled and available. Pass background=true to run it as a managed job readable at /proc/<id>.",
             json!({
                 "type": "object",
                 "properties": {
@@ -475,6 +477,30 @@ async fn glob(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorD
     Ok(paths.join("\n"))
 }
 
+/// The sandbox containment for this session's children (D22, 0005 section
+/// 5.3).
+///
+/// Derived from the session's namespace state (the Fuse ns root or the Vfs
+/// workspace) and the [`nils_vfs::MountTable`] specs, through the
+/// process-wide [`nils_sandbox::SandboxRuntime`]. `None` when the runtime
+/// was never initialized, is disabled, or landlock is unavailable: the
+/// children then run exactly as in v0 (strictly additive).
+///
+/// Reusable by future increments - discovered CLIs (increment 3) and
+/// `/proc/exec` launches (increment 4) call the same builder.
+pub fn session_sandbox_policy(session: &NilsSession) -> Option<SandboxPolicy> {
+    let runtime = nils_sandbox::SandboxRuntime::get()?;
+    if !runtime.active() {
+        return None;
+    }
+    Some(SandboxPolicy::build(
+        &session.mounts,
+        session.ns_root.as_deref(),
+        &session.workspace,
+        runtime,
+    ))
+}
+
 async fn shell(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
     let command = text_arg(args, "command")?;
     if args
@@ -497,14 +523,39 @@ async fn shell(session: &NilsSession, args: &JsonObject) -> Result<String, Error
         .kill_on_drop(true)
         .env_clear()
         .envs(shell_env(session));
+    // Sandbox (D22, 0005 section 5.3): the policy derives from the session's
+    // namespace state; a setup failure aborts the spawn - a partially
+    // sandboxed child never runs.
+    let mut sandboxed = false;
+    if let Some(policy) = session_sandbox_policy(session)
+        && let Some(runtime) = nils_sandbox::SandboxRuntime::get()
+    {
+        nils_sandbox::apply_sandbox(&mut process, &policy, runtime).map_err(|error| {
+            ErrorData::internal_error(
+                format!(
+                    "sandbox: {error}; next: check `nils doctor`, or disable with [sandbox] enabled = false"
+                ),
+                None,
+            )
+        })?;
+        sandboxed = true;
+    }
     let output = tokio::time::timeout(std::time::Duration::from_secs(timeout), process.output())
         .await
         .map_err(|_| {
             ErrorData::internal_error(format!("command timed out after {timeout}s"), None)
         })?
         .map_err(|error| ErrorData::internal_error(format!("spawn: {error}"), None))?;
+    let exit_code = output.status.code().unwrap_or(-1);
     let mut text = String::new();
-    text.push_str(&format!("exit: {}\n", output.status.code().unwrap_or(-1)));
+    // Loud degradation (0005 section 5.4): when the sandbox is enabled but
+    // landlock is unavailable, the first line records that this child ran
+    // unsandboxed - the broker audit content carries it too.
+    if let Some(warning) = nils_sandbox::unsandboxed_warning() {
+        text.push_str(&warning);
+        text.push('\n');
+    }
+    text.push_str(&format!("exit: {exit_code}\n"));
     if !output.stdout.is_empty() {
         text.push_str("stdout:\n");
         text.push_str(&truncate_bytes(
@@ -520,6 +571,13 @@ async fn shell(session: &NilsSession, args: &JsonObject) -> Result<String, Error
             20_000,
         ));
         text.push('\n');
+    }
+    // 0002 rule 7: errors carry the next step - when the sandbox was active
+    // and the command failed, the denied-path knob is named.
+    if sandboxed && exit_code != 0 {
+        text.push_str(
+            "next: if the sandbox denied a path the command needs, add it to [sandbox] writable_extra / read_extra; `nils doctor` shows the sandbox state\n",
+        );
     }
     Ok(text)
 }
@@ -537,6 +595,7 @@ async fn shell_background(session: &NilsSession, command: &str) -> Result<String
             command: command.to_string(),
             cwd: Some(shell_cwd(session)),
             env: shell_env(session),
+            sandbox: session_sandbox_policy(session),
         })
         .await
         .map_err(|error| ErrorData::internal_error(format!("spawn: {error}"), None))?;

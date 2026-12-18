@@ -11,6 +11,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 
+use nils_sandbox::SandboxPolicy;
+
 /// Identifier for a spawned job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
@@ -209,6 +211,11 @@ pub type JobRegistryError = JobError;
 /// that managed jobs inherited the daemon environment. An empty `env`
 /// inherits the daemon environment, which keeps
 /// [`JobRegistry::spawn_shell`]'s historical behavior.
+///
+/// `sandbox` carries the D22 containment for this child (the policy the
+/// session's shell would apply). `None` runs it unsandboxed: the sandbox is
+/// disabled, landlock is unavailable, or the process never initialized the
+/// runtime - the v0 behavior, byte-identical.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnSpec {
     /// The command string, run through `sh -c`.
@@ -218,6 +225,8 @@ pub struct SpawnSpec {
     /// The child's environment; see the type docs for the replacement
     /// semantics.
     pub env: Vec<(String, String)>,
+    /// The sandbox containment for this child (D22); see the type docs.
+    pub sandbox: Option<SandboxPolicy>,
 }
 
 pub struct JobRegistry {
@@ -320,6 +329,7 @@ impl JobRegistry {
             command,
             cwd: None,
             env: Vec::new(),
+            sandbox: None,
         })
         .await
     }
@@ -329,6 +339,10 @@ impl JobRegistry {
     ///
     /// See [`SpawnSpec`] for the environment semantics: a non-empty `env`
     /// replaces the inherited environment, an empty one inherits it.
+    ///
+    /// A `sandbox` policy is applied through the process-wide
+    /// [`nils_sandbox::SandboxRuntime`]: a containment setup failure aborts
+    /// the spawn (a partially sandboxed child never runs, D22).
     pub async fn spawn_with(&self, spec: SpawnSpec) -> Result<JobId, JobError> {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(&spec.command);
@@ -338,6 +352,12 @@ impl JobRegistry {
         if !spec.env.is_empty() {
             cmd.env_clear();
             cmd.envs(spec.env.iter().cloned());
+        }
+        if let Some(policy) = &spec.sandbox
+            && let Some(runtime) = nils_sandbox::SandboxRuntime::get()
+        {
+            nils_sandbox::apply_sandbox(&mut cmd, policy, runtime)
+                .map_err(|error| JobError::Spawn(format!("sandbox: {error}")))?;
         }
         self.spawn_command_inner(cmd, spec.command).await
     }
@@ -663,6 +683,7 @@ mod tests {
                     ),
                     ("NILS_TEST_VAR".to_string(), "nils-value".to_string()),
                 ],
+                sandbox: None,
             })
             .await
             .expect("spawn_with succeeds");
@@ -689,6 +710,7 @@ mod tests {
                 command: "echo [${PATH:+PATH-INHERITED}]".to_string(),
                 cwd: None,
                 env: Vec::new(),
+                sandbox: None,
             })
             .await
             .unwrap();

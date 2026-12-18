@@ -11,6 +11,17 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
+/// Initializes the process-wide sandbox runtime from the loaded config
+/// (D22, 0005 section 5.4). Best-effort: an unreadable config falls back to
+/// the defaults (enabled + host network); the subcommand that needs the
+/// config surfaces the real error before anything spawns.
+fn init_sandbox_runtime(config: Option<&NilsConfig>) {
+    match config {
+        Some(config) => nils_sandbox::SandboxRuntime::try_init(&config.sandbox),
+        None => nils_sandbox::SandboxRuntime::try_init(&nils_sandbox::SandboxConfig::default()),
+    };
+}
+
 #[derive(Parser)]
 #[command(name = "nils", version, about = "Nils coding agent harness")]
 struct Cli {
@@ -80,6 +91,13 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Initialize the sandbox runtime once per process, before anything
+    // spawns (idempotent). `Run` is excluded: it may carry an explicit
+    // `--config` whose `[sandbox]` section differs from the default one, and
+    // the first init wins - `run` initializes with the config it loaded.
+    if !matches!(cli.command, Some(Command::Run { .. })) {
+        init_sandbox_runtime(NilsConfig::load(None).ok().as_ref());
+    }
     match cli.command {
         None => {
             if std::io::stdin().is_terminal() {
@@ -148,6 +166,7 @@ async fn run(
     let prompt = prompt.unwrap_or_default();
     anyhow::ensure!(!prompt.trim().is_empty(), "nils run requires a prompt");
     let mut config = NilsConfig::load(config_path.as_deref())?;
+    init_sandbox_runtime(Some(&config));
     if let Some(provider) = provider {
         config.provider = provider;
     }
@@ -289,6 +308,35 @@ fn doctor() -> Result<()> {
     if let Some(reason) = degraded {
         println!("degraded : {reason}");
     }
+    // Sandbox state (D22, 0005 section 5.4): probe from the configured
+    // section; the runtime is process-wide, so this is what the spawn paths
+    // in this process would use.
+    init_sandbox_runtime(config.as_ref());
+    if let Some(runtime) = nils_sandbox::SandboxRuntime::get() {
+        println!(
+            "sandbox  : enabled {}",
+            if runtime.enabled() { "true" } else { "false" }
+        );
+        match runtime.landlock_abi() {
+            Some(abi) => println!("landlock : ABI {abi}"),
+            None => println!(
+                "landlock : UNSANDBOXED ({})",
+                runtime
+                    .unsandboxed_reason()
+                    .unwrap_or_else(|| "unknown reason".to_string())
+            ),
+        }
+        match (runtime.seccomp_available(), runtime.seccomp_reason()) {
+            (true, _) => println!("seccomp  : installed"),
+            (false, Some(reason)) => println!("seccomp  : unavailable ({reason})"),
+            (false, None) => println!("seccomp  : unavailable"),
+        }
+        println!("network  : {}", runtime.network().as_str());
+    }
+    // The recorded MCP gap (D22, 0005 section 5.5): oi-kit alpha.16's
+    // spawn_stdio exposes no Command hook, so MCP stdio children stay
+    // unsandboxed until oi-kit adds one.
+    println!("mcp stdio children: unsandboxed (oi-kit spawn_stdio has no Command hook; D22 gap)");
     println!(
         "git      : {}",
         std::process::Command::new("git")
@@ -348,6 +396,10 @@ async fn tool_command(
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(0);
+    // The sandbox runtime is process-wide (D22); this path delegates the
+    // spawn to the daemon, but the init keeps every entry point consistent
+    // (idempotent - the first init wins).
+    init_sandbox_runtime(NilsConfig::load(None).ok().as_ref());
     let tty = std::io::stdin().is_terminal();
     let cwd = std::env::current_dir().ok();
     let pid = Some(std::process::id());

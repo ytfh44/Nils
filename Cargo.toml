@@ -8,6 +8,7 @@ members = [
   "crates/nils-tui",
   "crates/nils-cli",
   "crates/nils-test-support",
+  "crates/nils-sandbox",
 ]
 
 [workspace.package]
@@ -50,6 +51,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio-tungstenite = { version = "0.29", features = ["connect"] }
 fuser = "0.20"
 libc = "0.2"
+landlock = "0.4"
 agent-client-protocol = "=2.2.0"
 agent-client-protocol-http = "=2.2.0"
 agent-client-protocol-schema = "=1.9.1"

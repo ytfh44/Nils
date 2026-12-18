@@ -9,6 +9,11 @@ use nils_core::{NilsAgent, NilsConfig};
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = NilsConfig::load(None)?;
+    // Initialize the process-wide sandbox runtime before anything spawns
+    // (D22, 0005 section 5.4): every agent-spawned child this daemon starts
+    // is then contained; the daemon itself stays unsandboxed (it is the
+    // enforcer, 0005 section 5.3).
+    nils_sandbox::SandboxRuntime::try_init(&config.sandbox);
     // One daemon per user (D5): a nils mount present at a fresh start
     // belongs to a dead previous daemon, so sweep it before serving (D18).
     sweep_stale(&state_dir());

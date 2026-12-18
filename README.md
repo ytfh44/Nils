@@ -2,7 +2,7 @@
 
 A coding-agent harness built on [oi-kit](https://crates.io/crates/oi-kit-agent).
 
-> Status: v0 is usable (daemon + ACP + FUSE namespace + minimal TUI). There is still no sandbox; do not treat it as multi-tenant isolation.
+> Status: v0 is usable (daemon + ACP + FUSE namespace + minimal TUI). Agent-spawned children are sandboxed by default (landlock + seccomp, plus a network namespace when configured); do not treat it as multi-tenant isolation.
 
 ## Quick start
 
@@ -42,7 +42,15 @@ The design records under [Docs](#docs) cover specs, tiers, selectors, `/proc`, a
 
 ## Security (read this)
 
-v0 has **no sandbox**: `shell` runs with the current user's privileges. Approvals are a choice, not a boundary, and the read-only mount check only constrains the file tools. The default is `ask`; confirm the input is trusted before using `--mode auto` in CI/scripts. Do not drive the shell from untrusted input, and do not treat v0 as multi-tenant isolation.
+**Sandbox (D22).** Every agent-spawned child - the `shell` tool (foreground and background jobs) and broker-executed commands - is contained by landlock (a path policy derived from the mount specs) plus a seccomp syscall baseline, and by a network namespace when `[sandbox] network` is `loopback` or `none`. The sandbox is on by default; `[sandbox] enabled = false` is the escape hatch. `nils doctor` reports the resolved state (landlock ABI, seccomp, network mode), and landlock-unavailable machines degrade loudly - an `UNSANDBOXED` warning in doctor and in shell output - with behavior identical to v0. When the sandbox denies a path a command needs, the command fails with the kernel's denial and the tool output points at `[sandbox] writable_extra` / `read_extra`.
+
+**Approvals remain the interactive layer**: a choice users make, enforced per call (the default is `ask`). The sandbox is the containment behind that choice, not a replacement for it; confirm the input is trusted before using `--mode auto` in CI/scripts.
+
+**The supervisor is not sandboxed**: `nilsd` runs with the current user's privileges - it is the enforcer. The trust model stays single-user; do not treat Nils as multi-tenant isolation.
+
+**Known gap**: MCP stdio children are unsandboxed - oi-kit's `spawn_stdio` exposes no Command hook (D22). `nils doctor` surfaces the gap until oi-kit adds one.
+
+Do not drive the shell from untrusted input.
 
 ## Build and checks
 

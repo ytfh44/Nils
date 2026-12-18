@@ -67,6 +67,12 @@ impl McpProvider {
             tools_version: Arc::new(AtomicU64::new(0)),
             trace_context: None,
         };
+        // D22 gap (0005 section 5.5): oi-kit alpha.16's spawn_stdio exposes
+        // no Command hook, so MCP stdio children stay UNSANDBOXED this
+        // cycle - unlike shell children, they never pass through
+        // nils_sandbox::apply_sandbox. `nils doctor` surfaces the gap; closing
+        // it needs an oi-kit hook. Do not "fix" this by wrapping the command
+        // in a shell: that would change the child's process semantics.
         let client = spawn_stdio(command, context)
             .await
             .map_err(|error| VfsError::Io(error.to_string()))?;

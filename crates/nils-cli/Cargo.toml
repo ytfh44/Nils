@@ -20,6 +20,7 @@ path = "src/bin/nilsd.rs"
 [dependencies]
 nils-core = { path = "../nils-core" }
 nils-vfs = { path = "../nils-vfs" }
+nils-sandbox = { path = "../nils-sandbox" }
 nils-acp = { path = "../nils-acp" }
 nils-tui = { path = "../nils-tui" }
 anyhow.workspace = true

@@ -5,6 +5,11 @@ use anyhow::{Context, Result};
 use serde::de;
 use serde::{Deserialize, Serialize};
 
+// The `[sandbox]` section (D22, 0005 section 5.4): the type lives in
+// nils-sandbox (the runtime consumes it); nils-core re-exports it so the
+// config surface stays `nils_core::config::SandboxConfig`.
+pub use nils_sandbox::{SandboxConfig, SandboxNetwork};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
@@ -64,6 +69,10 @@ pub struct NilsConfig {
     pub providers: HashMap<String, ProviderConfig>,
     pub mcp: McpConfig,
     pub ui: UiConfig,
+    /// The `[sandbox]` section (D22): containment for agent-spawned
+    /// children. Absent config means enabled + host network (strictly
+    /// additive: a config written before the section existed keeps working).
+    pub sandbox: SandboxConfig,
 }
 
 impl Default for NilsConfig {
@@ -75,6 +84,7 @@ impl Default for NilsConfig {
             providers: HashMap::new(),
             mcp: McpConfig::default(),
             ui: UiConfig::default(),
+            sandbox: SandboxConfig::default(),
         }
     }
 }
@@ -299,5 +309,73 @@ args = ["--stdio"]
         .unwrap();
         assert_eq!(config.mcp.servers["demo"].command, "demo-server");
         assert_eq!(config.mcp.servers["demo"].args, ["--stdio"]);
+    }
+
+    #[test]
+    fn absent_sandbox_section_defaults_to_enabled_host() {
+        // Strictly additive: a config without [sandbox] parses, and the
+        // sandbox is on with the host network (the v0 network behavior).
+        let config: NilsConfig = toml::from_str(
+            r#"
+provider = "mock"
+model = "mock"
+"#,
+        )
+        .unwrap();
+        assert!(config.sandbox.enabled);
+        assert_eq!(config.sandbox.network, SandboxNetwork::Host);
+        assert!(config.sandbox.writable_extra.is_empty());
+        assert!(config.sandbox.read_extra.is_empty());
+        assert!(config.sandbox.seccomp_deny_extra.is_empty());
+    }
+
+    #[test]
+    fn full_sandbox_section_parses() {
+        let config: NilsConfig = toml::from_str(
+            r#"
+provider = "mock"
+model = "mock"
+
+[sandbox]
+enabled = false
+network = "loopback"
+writable_extra = ["/var/tmp/nils"]
+read_extra = ["/srv/data"]
+seccomp_deny_extra = ["ptrace"]
+"#,
+        )
+        .unwrap();
+        assert!(!config.sandbox.enabled);
+        assert_eq!(config.sandbox.network, SandboxNetwork::Loopback);
+        assert_eq!(
+            config.sandbox.writable_extra,
+            vec![std::path::PathBuf::from("/var/tmp/nils")]
+        );
+        assert_eq!(
+            config.sandbox.read_extra,
+            vec![std::path::PathBuf::from("/srv/data")]
+        );
+        assert_eq!(
+            config.sandbox.seccomp_deny_extra,
+            vec!["ptrace".to_string()]
+        );
+    }
+
+    #[test]
+    fn partial_sandbox_section_keeps_field_defaults() {
+        // A section with only `enabled = false`: the other fields keep their
+        // serde defaults (host network, empty extras).
+        let config: NilsConfig = toml::from_str(
+            r#"
+provider = "mock"
+model = "mock"
+
+[sandbox]
+enabled = false
+"#,
+        )
+        .unwrap();
+        assert!(!config.sandbox.enabled);
+        assert_eq!(config.sandbox.network, SandboxNetwork::Host);
     }
 }

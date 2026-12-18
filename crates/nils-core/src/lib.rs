@@ -29,5 +29,6 @@ pub use jobs::{Job, JobError, JobId, JobRegistry, JobStatus, RingBuffer};
 pub use selector::{Selector, SelectorError, parse_selector};
 pub use session::NilsSession;
 pub use store::{NilsStore, SessionInfo};
+pub use tools::session_sandbox_policy;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
