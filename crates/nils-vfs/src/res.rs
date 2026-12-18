@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::mcp::McpProvider;
 use crate::web::WebProvider;
-use crate::{Entry, Provider, ReadResult, Stat, VfsError, WriteResult};
+use crate::{Backing, Entry, Policy, Provider, ReadResult, Scope, Spec, Stat, VfsError, WriteResult};
 
 pub struct ResProvider {
     web: Arc<WebProvider>,
@@ -34,6 +34,14 @@ impl ResProvider {
 impl Provider for ResProvider {
     fn scheme(&self) -> &'static str {
         "res"
+    }
+    fn spec(&self) -> Spec {
+        Spec {
+            backing: Backing::Remote,
+            immutable: false,
+            scope: Scope::Workspace,
+            policy: Policy::ReadOnly,
+        }
     }
 
     async fn list(&self, path: &str) -> Result<Vec<Entry>, VfsError> {

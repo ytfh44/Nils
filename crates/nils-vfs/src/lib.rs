@@ -14,6 +14,42 @@ pub enum Policy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backing {
+    File,
+    Virtual,
+    Remote,
+    Device,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Workspace,
+    Sandbox,
+    Coordination,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spec {
+    pub backing: Backing,
+    pub immutable: bool,
+    pub scope: Scope,
+    pub policy: Policy,
+}
+
+pub type SchemeSpec = Spec;
+
+impl From<Policy> for Spec {
+    fn from(policy: Policy) -> Self {
+        Self {
+            backing: Backing::File,
+            immutable: false,
+            scope: Scope::Workspace,
+            policy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     File,
     Directory,
@@ -104,6 +140,14 @@ fn percent_decode(raw: &str) -> String {
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn scheme(&self) -> &'static str;
+    fn spec(&self) -> Spec {
+        Spec {
+            backing: Backing::File,
+            immutable: false,
+            scope: Scope::Workspace,
+            policy: Policy::ReadWrite,
+        }
+    }
     async fn list(&self, path: &str) -> Result<Vec<Entry>, VfsError>;
     async fn read(&self, path: &str) -> Result<ReadResult, VfsError>;
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<WriteResult, VfsError>;
@@ -444,6 +488,14 @@ impl Provider for HelpProvider {
     fn scheme(&self) -> &'static str {
         "help"
     }
+    fn spec(&self) -> Spec {
+        Spec {
+            backing: Backing::Virtual,
+            immutable: false,
+            scope: Scope::Workspace,
+            policy: Policy::ReadOnly,
+        }
+    }
 
     async fn list(&self, _path: &str) -> Result<Vec<Entry>, VfsError> {
         let mut names: Vec<String> = self.docs.keys().cloned().collect();
@@ -491,13 +543,14 @@ impl Provider for HelpProvider {
 pub struct Mount {
     pub point: String,
     pub provider: Arc<dyn Provider>,
-    pub policy: Policy,
+    pub spec: Spec,
 }
 
 pub struct MountInfo {
     pub point: String,
     pub scheme: String,
     pub policy: Policy,
+    pub spec: Spec,
 }
 
 pub struct MountTable {
@@ -526,22 +579,42 @@ impl MountTable {
                 Mount {
                     point: "/work".to_string(),
                     provider: local,
-                    policy: Policy::ReadWrite,
+                    spec: Spec {
+                        backing: Backing::File,
+                        immutable: false,
+                        scope: Scope::Workspace,
+                        policy: Policy::ReadWrite,
+                    },
                 },
                 Mount {
                     point: "/mem".to_string(),
                     provider: mem,
-                    policy: Policy::ReadWrite,
+                    spec: Spec {
+                        backing: Backing::File,
+                        immutable: false,
+                        scope: Scope::Workspace,
+                        policy: Policy::ReadWrite,
+                    },
                 },
                 Mount {
                     point: "/help".to_string(),
                     provider: help,
-                    policy: Policy::ReadOnly,
+                    spec: Spec {
+                        backing: Backing::Virtual,
+                        immutable: false,
+                        scope: Scope::Workspace,
+                        policy: Policy::ReadOnly,
+                    },
                 },
                 Mount {
                     point: "/res".to_string(),
                     provider: res,
-                    policy: Policy::ReadOnly,
+                    spec: Spec {
+                        backing: Backing::Remote,
+                        immutable: false,
+                        scope: Scope::Workspace,
+                        policy: Policy::ReadOnly,
+                    },
                 },
             ]),
             generation: AtomicU64::new(1),
@@ -560,7 +633,8 @@ impl MountTable {
             .map(|mount| MountInfo {
                 point: mount.point.clone(),
                 scheme: mount.provider.scheme().to_string(),
-                policy: mount.policy,
+                policy: mount.spec.policy,
+                spec: mount.spec,
             })
             .collect()
     }
@@ -581,11 +655,12 @@ impl MountTable {
             .any(|mount| mount.point == path)
     }
 
-    pub fn add(&self, point: impl Into<String>, provider: Arc<dyn Provider>, policy: Policy) {
+    pub fn add(&self, point: impl Into<String>, provider: Arc<dyn Provider>, spec: impl Into<Spec>) {
+        let spec = spec.into();
         self.mounts.write().unwrap().push(Mount {
             point: point.into(),
             provider,
-            policy,
+            spec,
         });
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
@@ -601,7 +676,7 @@ impl MountTable {
         removed
     }
 
-    fn resolve(&self, raw: &str) -> Result<(Arc<dyn Provider>, String, Policy), VfsError> {
+    fn resolve(&self, raw: &str) -> Result<(Arc<dyn Provider>, String, Spec), VfsError> {
         let mounts = self.mounts.read().unwrap();
         if let Some((scheme, rest)) = raw.split_once("://") {
             let mount = mounts
@@ -614,7 +689,7 @@ impl MountTable {
                         .map(|mount| mount.provider.scheme().to_string())
                         .collect(),
                 })?;
-            return Ok((mount.provider.clone(), percent_decode(rest), mount.policy));
+            return Ok((mount.provider.clone(), percent_decode(rest), mount.spec));
         }
         let mut best: Option<&Mount> = None;
         for mount in mounts.iter() {
@@ -630,17 +705,17 @@ impl MountTable {
             .strip_prefix(&mount.point)
             .unwrap_or(raw)
             .trim_start_matches('/');
-        Ok((mount.provider.clone(), relative.to_string(), mount.policy))
+        Ok((mount.provider.clone(), relative.to_string(), mount.spec))
     }
 
     pub async fn read(&self, raw: &str) -> Result<ReadResult, VfsError> {
-        let (provider, path, _) = self.resolve(raw)?;
+        let (provider, path, _spec) = self.resolve(raw)?;
         provider.read(&path).await
     }
 
     pub async fn write(&self, raw: &str, bytes: &[u8]) -> Result<WriteResult, VfsError> {
-        let (provider, path, policy) = self.resolve(raw)?;
-        if policy == Policy::ReadOnly {
+        let (provider, path, spec) = self.resolve(raw)?;
+        if spec.policy == Policy::ReadOnly {
             return Err(VfsError::ReadOnly {
                 path: raw.to_string(),
             });
@@ -649,18 +724,18 @@ impl MountTable {
     }
 
     pub async fn list_path(&self, raw: &str) -> Result<Vec<Entry>, VfsError> {
-        let (provider, path, _) = self.resolve(raw)?;
+        let (provider, path, _spec) = self.resolve(raw)?;
         provider.list(&path).await
     }
 
     pub async fn stat(&self, raw: &str) -> Result<Stat, VfsError> {
-        let (provider, path, _) = self.resolve(raw)?;
+        let (provider, path, _spec) = self.resolve(raw)?;
         provider.stat(&path).await
     }
 
     pub async fn mkdir(&self, raw: &str) -> Result<(), VfsError> {
-        let (provider, path, policy) = self.resolve(raw)?;
-        if policy == Policy::ReadOnly {
+        let (provider, path, spec) = self.resolve(raw)?;
+        if spec.policy == Policy::ReadOnly {
             return Err(VfsError::ReadOnly {
                 path: raw.to_string(),
             });
@@ -669,8 +744,8 @@ impl MountTable {
     }
 
     pub async fn remove(&self, raw: &str) -> Result<(), VfsError> {
-        let (provider, path, policy) = self.resolve(raw)?;
-        if policy == Policy::ReadOnly {
+        let (provider, path, spec) = self.resolve(raw)?;
+        if spec.policy == Policy::ReadOnly {
             return Err(VfsError::ReadOnly {
                 path: raw.to_string(),
             });
@@ -679,9 +754,9 @@ impl MountTable {
     }
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), VfsError> {
-        let (provider, from_path, policy) = self.resolve(from)?;
-        let (to_provider, to_path, to_policy) = self.resolve(to)?;
-        if policy == Policy::ReadOnly || to_policy == Policy::ReadOnly {
+        let (provider, from_path, from_spec) = self.resolve(from)?;
+        let (to_provider, to_path, to_spec) = self.resolve(to)?;
+        if from_spec.policy == Policy::ReadOnly || to_spec.policy == Policy::ReadOnly {
             return Err(VfsError::ReadOnly {
                 path: from.to_string(),
             });
