@@ -109,12 +109,17 @@ fn definitions() -> Vec<Tool> {
         ),
         tool(
             "shell",
-            "Run a shell command in the workspace. No sandbox in v0; approval is required.",
+            "Run a shell command in the workspace. No sandbox in v0; approval is required. Pass background=true to run it as a managed job readable at /proc/<id>.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_secs": {"type": "integer", "minimum": 1}
+                    "timeout_secs": {"type": "integer", "minimum": 1},
+                    "background": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true the command runs as a managed job readable at /proc/<id>."
+                    }
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -462,6 +467,13 @@ async fn glob(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorD
 
 async fn shell(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
     let command = text_arg(args, "command")?;
+    if args
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return shell_background(session, &command).await;
+    }
     let timeout = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
@@ -504,6 +516,36 @@ async fn shell(session: &NilsSession, args: &JsonObject) -> Result<String, Error
         text.push('\n');
     }
     Ok(text)
+}
+
+/// Starts a managed job instead of waiting for the command to finish.
+///
+/// `JobRegistry::spawn_shell` has no cwd or environment hooks (jobs.rs is
+/// outside this change), so the session workspace is applied with a `cd`
+/// prefix. The managed job therefore inherits the daemon environment
+/// instead of the filtered foreground environment.
+async fn shell_background(session: &NilsSession, command: &str) -> Result<String, ErrorData> {
+    let managed = format!(
+        "cd -- {} && {{\n{command}\n}}",
+        shell_quote(&session.workspace.to_string_lossy())
+    );
+    let id = session
+        .jobs
+        .spawn_shell(managed)
+        .await
+        .map_err(|error| ErrorData::internal_error(format!("spawn: {error}"), None))?;
+    let status = session
+        .jobs
+        .status(id)
+        .map(|status| status.as_str())
+        .unwrap_or("running");
+    Ok(format!(
+        "started {id} (status {status}); read /proc/{id}/status, /proc/{id}/stdout, /proc/{id}/stderr; cancel with write to /proc/{id}/kill"
+    ))
+}
+
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
 fn truncate_bytes(text: &str, max: usize) -> String {
@@ -763,6 +805,106 @@ mod tests {
                 "/help/tools.md: read, write, ls, grep, glob, shell, help: local tools (M1)"
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn shell_schema_exposes_background_flag() {
+        let tools = definitions();
+        let shell_tool = tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == "shell")
+            .expect("shell tool is defined");
+        let properties = shell_tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("shell schema has properties");
+        let background = properties
+            .get("background")
+            .expect("shell schema exposes background");
+        assert_eq!(background.get("type"), Some(&json!("boolean")));
+        assert_eq!(background.get("default"), Some(&json!(false)));
+        assert!(
+            background
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("/proc/<id>")
+        );
+        let required = shell_tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("shell schema has required");
+        assert!(required.iter().any(|name| name == "command"));
+        assert!(!required.iter().any(|name| name == "background"));
+    }
+
+    #[tokio::test]
+    async fn background_shell_starts_a_managed_job() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        let text = shell(
+            &session,
+            &object(&[
+                ("command", json!("echo hello")),
+                ("background", json!(true)),
+            ]),
+        )
+        .await
+        .expect("background shell starts");
+        assert!(text.starts_with("started job-"), "{text}");
+        assert!(text.contains("read /proc/job-"), "{text}");
+        assert!(text.contains("cancel with write to /proc/job-"), "{text}");
+        let ids = session.jobs.list();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let id = ids[0].to_string();
+        assert!(text.contains(&id), "{text}");
+        let status = session
+            .mounts
+            .read(&format!("/proc/{id}/status"))
+            .await
+            .expect("managed job is readable at /proc");
+        let status = String::from_utf8(status.bytes).expect("status is UTF-8");
+        assert!(status.contains(&format!("id: {id}")), "{status}");
+    }
+
+    #[tokio::test]
+    async fn background_shell_runs_in_the_session_workspace() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        shell(
+            &session,
+            &object(&[("command", json!("pwd -P")), ("background", json!(true))]),
+        )
+        .await
+        .expect("background shell starts");
+        let ids = session.jobs.list();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let id = ids[0];
+        let status = session.jobs.wait(id).await.expect("job finishes");
+        assert!(status.is_completed(), "{status:?}");
+        let stdout = session.jobs.stdout(id).expect("stdout is captured");
+        let expected = workspace
+            .path
+            .canonicalize()
+            .expect("canonicalize temporary workspace");
+        assert_eq!(stdout.trim(), expected.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn foreground_shell_still_waits_and_reports_capture() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        let text = shell(&session, &object(&[("command", json!("echo hello"))]))
+            .await
+            .expect("foreground shell runs");
+        assert!(text.starts_with("exit: 0"), "{text}");
+        assert!(text.contains("stdout:\nhello"), "{text}");
+        assert!(
+            session.jobs.is_empty(),
+            "foreground commands must not create jobs"
         );
     }
 }
