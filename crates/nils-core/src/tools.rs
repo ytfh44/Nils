@@ -447,8 +447,28 @@ fn help(session: &NilsSession) -> String {
         .map(|mount| format!("{} ({})", mount.point, mount.scheme))
         .collect::<Vec<_>>()
         .join("\n");
+    let docs = session
+        .mounts
+        .enumerate()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|(path, content)| {
+                    let summary = content.lines().next().unwrap_or("").trim();
+                    if summary.is_empty() {
+                        path
+                    } else {
+                        format!("{path}: {summary}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|docs| !docs.is_empty())
+        .unwrap_or_else(|| "(none)".to_string());
     format!(
         "Nils tools:\nread, write, ls, grep, glob, shell, help\n\nMounts:\n{mounts}\n\n\
+         Documents:\n{docs}\n\n\
          /work is the workspace, /mem is session memory, /res holds read-only resources, \
          /help has generated documentation."
     )
@@ -650,5 +670,21 @@ mod tests {
         let error = read_selector("bogus").await.unwrap_err();
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert!(error.message.contains("invalid selector"), "{error:?}");
+    }
+
+    #[test]
+    fn help_lists_enumerated_docs_with_first_line_summaries() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        let text = help(&session);
+        assert!(text.contains("Mounts:"), "{text}");
+        assert!(text.contains("Documents:"), "{text}");
+        assert!(text.contains("/help/README.md: Nils help"), "{text}");
+        assert!(
+            text.contains(
+                "/help/tools.md: read, write, ls, grep, glob, shell, help: local tools (M1)"
+            ),
+            "{text}"
+        );
     }
 }
