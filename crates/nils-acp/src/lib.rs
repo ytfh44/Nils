@@ -206,7 +206,34 @@ pub async fn serve_peer(
                                 json!({
                                     "point": mount.point,
                                     "scheme": mount.scheme,
-                                    "policy": if mount.policy == nils_vfs::Policy::ReadOnly { "ro" } else { "rw" }
+                                    "policy": if mount.spec.policy == nils_vfs::Policy::ReadOnly { "ro" } else { "rw" },
+"backing": match mount.spec.backing {
+    nils_vfs::Backing::File => "file",
+    nils_vfs::Backing::Virtual => "virtual",
+    nils_vfs::Backing::Remote => "remote",
+    nils_vfs::Backing::Device => "device",
+},
+"scope": match mount.spec.scope {
+    nils_vfs::Scope::Workspace => "workspace",
+    nils_vfs::Scope::Sandbox => "sandbox",
+    nils_vfs::Scope::Coordination => "coordination",
+},
+"immutable": mount.spec.immutable,
+"spec": {
+    "backing": match mount.spec.backing {
+        nils_vfs::Backing::File => "file",
+        nils_vfs::Backing::Virtual => "virtual",
+        nils_vfs::Backing::Remote => "remote",
+        nils_vfs::Backing::Device => "device",
+    },
+    "immutable": mount.spec.immutable,
+    "scope": match mount.spec.scope {
+        nils_vfs::Scope::Workspace => "workspace",
+        nils_vfs::Scope::Sandbox => "sandbox",
+        nils_vfs::Scope::Coordination => "coordination",
+    },
+    "policy": if mount.spec.policy == nils_vfs::Policy::ReadOnly { "ro" } else { "rw" }
+}
                                 })
                             })
                             .collect::<Vec<_>>();
