@@ -893,4 +893,361 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn spec_resolution_mount_list_exposes_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let infos = table.list();
+        let work = infos.iter().find(|info| info.point == "/work").unwrap();
+        assert_eq!(work.spec.backing, Backing::File);
+        assert_eq!(work.spec.scope, Scope::Workspace);
+        assert_eq!(work.spec.policy, Policy::ReadWrite);
+        assert!(!work.spec.immutable);
+        assert_eq!(work.policy, Policy::ReadWrite);
+        let help = infos.iter().find(|info| info.point == "/help").unwrap();
+        assert_eq!(help.spec.backing, Backing::Virtual);
+        assert_eq!(help.spec.policy, Policy::ReadOnly);
+        let res = infos.iter().find(|info| info.point == "/res").unwrap();
+        assert_eq!(res.spec.backing, Backing::Remote);
+        assert_eq!(res.spec.policy, Policy::ReadOnly);
+        let mem = infos.iter().find(|info| info.point == "/mem").unwrap();
+        assert_eq!(mem.spec.backing, Backing::File);
+        assert_eq!(mem.spec.policy, Policy::ReadWrite);
+    }
+
+    #[test]
+    fn spec_resolution_provider_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalProvider::new(dir.path()).unwrap();
+        assert_eq!(local.spec().backing, Backing::File);
+        assert_eq!(local.spec().policy, Policy::ReadWrite);
+        assert_eq!(local.spec().scope, Scope::Workspace);
+        assert!(!local.spec().immutable);
+        let mem = MemProvider::default();
+        assert_eq!(mem.spec().backing, Backing::File);
+        assert_eq!(mem.spec().policy, Policy::ReadWrite);
+        let help = HelpProvider::new();
+        assert_eq!(help.spec().backing, Backing::Virtual);
+        assert_eq!(help.spec().policy, Policy::ReadOnly);
+    }
+
+    #[test]
+    fn spec_resolution_resolve_by_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let (provider, path, spec) = table.resolve("/work/hello.txt").unwrap();
+        assert_eq!(provider.scheme(), "local");
+        assert_eq!(path, "hello.txt");
+        assert_eq!(spec.policy, Policy::ReadWrite);
+        assert_eq!(spec.backing, Backing::File);
+
+        let (provider, path, spec) = table.resolve("/help/README.md").unwrap();
+        assert_eq!(provider.scheme(), "help");
+        assert_eq!(path, "README.md");
+        assert_eq!(spec.policy, Policy::ReadOnly);
+
+        let (provider, path, spec) = table.resolve("/res").unwrap();
+        assert_eq!(provider.scheme(), "res");
+        assert_eq!(path, "");
+        assert_eq!(spec.policy, Policy::ReadOnly);
+        assert_eq!(spec.backing, Backing::Remote);
+
+        let (provider, path, spec) = table.resolve("/mem").unwrap();
+        assert_eq!(provider.scheme(), "mem");
+        assert_eq!(path, "");
+        assert_eq!(spec.policy, Policy::ReadWrite);
+    }
+
+    #[test]
+    fn spec_resolution_resolve_unknown_returns_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        assert!(matches!(
+            table.resolve("/nope/x"),
+            Err(VfsError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn spec_resolution_resolve_by_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let (provider, path, spec) = table.resolve("mem://notes/a%20b").unwrap();
+        assert_eq!(provider.scheme(), "mem");
+        assert_eq!(path, "notes/a b");
+        assert_eq!(spec.policy, Policy::ReadWrite);
+
+        let (provider, path, spec) = table.resolve("help://tools.md").unwrap();
+        assert_eq!(provider.scheme(), "help");
+        assert_eq!(path, "tools.md");
+        assert_eq!(spec.policy, Policy::ReadOnly);
+    }
+
+    #[test]
+    fn spec_resolution_resolve_unknown_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let result = table.resolve("ftp://x");
+        assert!(result.is_err());
+        if let Err(err) = result {
+            assert!(matches!(err, VfsError::UnknownScheme { .. }));
+        }
+    }
+
+    #[test]
+    fn spec_resolution_longest_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let nested_root = tempfile::tempdir().unwrap();
+        let nested = Arc::new(LocalProvider::new(nested_root.path()).unwrap());
+        table.add(
+            "/work/nested",
+            nested,
+            Spec {
+                backing: Backing::File,
+                immutable: false,
+                scope: Scope::Workspace,
+                policy: Policy::ReadOnly,
+            },
+        );
+        let (provider, path, spec) = table.resolve("/work/nested/file.txt").unwrap();
+        assert_eq!(provider.scheme(), "local");
+        assert_eq!(path, "file.txt");
+        assert_eq!(spec.policy, Policy::ReadOnly);
+
+        let (provider, path, spec) = table.resolve("/work/other.txt").unwrap();
+        assert_eq!(provider.scheme(), "local");
+        assert_eq!(path, "other.txt");
+        assert_eq!(spec.policy, Policy::ReadWrite);
+    }
+
+    #[test]
+    fn spec_resolution_custom_mount_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let mem: Arc<dyn Provider> = Arc::new(MemProvider::default());
+        table.add(
+            "/coord",
+            mem,
+            Spec {
+                backing: Backing::Virtual,
+                immutable: true,
+                scope: Scope::Coordination,
+                policy: Policy::ReadOnly,
+            },
+        );
+        let info = table
+            .list()
+            .into_iter()
+            .find(|i| i.point == "/coord")
+            .unwrap();
+        assert_eq!(info.spec.backing, Backing::Virtual);
+        assert!(info.spec.immutable);
+        assert_eq!(info.spec.scope, Scope::Coordination);
+        assert_eq!(info.spec.policy, Policy::ReadOnly);
+        let (provider, path, spec) = table.resolve("/coord/x").unwrap();
+        assert_eq!(provider.scheme(), "mem");
+        assert_eq!(path, "x");
+        assert!(spec.immutable);
+        assert_eq!(spec.scope, Scope::Coordination);
+    }
+
+    #[test]
+    fn spec_resolution_from_policy() {
+        let spec: Spec = Policy::ReadWrite.into();
+        assert_eq!(spec.backing, Backing::File);
+        assert!(!spec.immutable);
+        assert_eq!(spec.scope, Scope::Workspace);
+        assert_eq!(spec.policy, Policy::ReadWrite);
+        let spec: Spec = Policy::ReadOnly.into();
+        assert_eq!(spec.policy, Policy::ReadOnly);
+    }
+
+    #[tokio::test]
+    async fn ro_rw_mounts_reject_writes_on_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        for path in ["/help/README.md", "/res/mcp", "/res/web"] {
+            let result = table.write(path, b"x").await;
+            assert!(
+                matches!(result, Err(VfsError::ReadOnly { .. })),
+                "write {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ro_rw_mounts_reject_mkdir_remove_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        assert!(matches!(
+            table.mkdir("/help/newdir").await,
+            Err(VfsError::ReadOnly { .. })
+        ));
+        assert!(matches!(
+            table.remove("/help/README.md").await,
+            Err(VfsError::ReadOnly { .. })
+        ));
+        assert!(matches!(
+            table.rename("/work/a", "/help/b").await,
+            Err(VfsError::ReadOnly { .. })
+        ));
+        assert!(matches!(
+            table.rename("/help/a", "/work/b").await,
+            Err(VfsError::ReadOnly { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn ro_rw_read_write_mounts_allow_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        table.write("/work/hello.txt", b"hi").await.unwrap();
+        assert_eq!(table.read("/work/hello.txt").await.unwrap().bytes, b"hi");
+        table.write("/mem/note", b"yo").await.unwrap();
+        assert_eq!(table.read("/mem/note").await.unwrap().bytes, b"yo");
+        table.mkdir("/work/sub").await.unwrap();
+        table.write("/work/sub/f.txt", b"data").await.unwrap();
+        table
+            .rename("/work/sub/f.txt", "/work/sub/g.txt")
+            .await
+            .unwrap();
+        assert!(table.read("/work/sub/g.txt").await.is_ok());
+        table.remove("/work/sub/g.txt").await.unwrap();
+        assert!(table.read("/work/sub/g.txt").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ro_rw_custom_read_only_mount_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let mem: Arc<dyn Provider> = Arc::new(MemProvider::default());
+        table.add("/ro", mem, Policy::ReadOnly);
+        assert!(matches!(
+            table.write("/ro/x", b"x").await,
+            Err(VfsError::ReadOnly { .. })
+        ));
+        assert!(table.read("/ro/x").await.is_err());
+    }
+
+    #[test]
+    fn escape_local_resolve_rejects_absolute_and_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = LocalProvider::new(dir.path()).unwrap();
+        assert!(matches!(
+            provider.resolve("/abs"),
+            Err(VfsError::Escape { .. })
+        ));
+        assert!(matches!(
+            provider.resolve("../x"),
+            Err(VfsError::Escape { .. })
+        ));
+        assert!(matches!(
+            provider.resolve("a/../b"),
+            Err(VfsError::Escape { .. })
+        ));
+        assert!(matches!(
+            provider.resolve("a/./../../b"),
+            Err(VfsError::Escape { .. })
+        ));
+    }
+
+    #[test]
+    fn escape_local_resolve_accepts_safe_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = LocalProvider::new(dir.path()).unwrap();
+        let path = provider.resolve("a/b.txt").unwrap();
+        assert!(path.starts_with(dir.path()));
+        assert_eq!(path, dir.path().join("a/b.txt"));
+    }
+
+    #[tokio::test]
+    async fn escape_mount_table_rejects_traversal_and_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        assert!(matches!(
+            table.read("/work/../../etc/passwd").await,
+            Err(VfsError::Escape { .. })
+        ));
+        assert!(matches!(
+            table.write("/work/../escape", b"x").await,
+            Err(VfsError::Escape { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn escape_checked_rejects_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            let _ = std::os::unix::fs::symlink(outside.path(), &link);
+            let provider = LocalProvider::new(dir.path()).unwrap();
+            assert!(provider.resolve("link/secret.txt").is_ok());
+            let result = provider.checked("link/secret.txt");
+            assert!(matches!(result, Err(VfsError::Escape { .. })));
+        }
+    }
+
+    #[test]
+    fn generation_initial_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        assert_eq!(table.generation(), 1);
+    }
+
+    #[test]
+    fn generation_increments_on_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let before = table.generation();
+        let mem: Arc<dyn Provider> = Arc::new(MemProvider::default());
+        table.add("/extra", mem, Policy::ReadWrite);
+        assert_eq!(table.generation(), before + 1);
+    }
+
+    #[test]
+    fn generation_increments_on_remove_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let before = table.generation();
+        assert!(table.remove_mount("/help"));
+        assert_eq!(table.generation(), before + 1);
+        let before2 = table.generation();
+        assert!(!table.remove_mount("/help"));
+        assert_eq!(table.generation(), before2);
+    }
+
+    #[test]
+    fn generation_increments_multiple_adds() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let start = table.generation();
+        for i in 0..3 {
+            let mem: Arc<dyn Provider> = Arc::new(MemProvider::default());
+            table.add(format!("/m{i}"), mem, Policy::ReadWrite);
+        }
+        assert_eq!(table.generation(), start + 3);
+    }
+
+    #[test]
+    fn is_mount_point_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        assert!(table.is_mount_point("/work"));
+        assert!(table.is_mount_point("/help"));
+        assert!(!table.is_mount_point("/work/x"));
+        assert!(!table.is_mount_point("/nope"));
+    }
+
+    #[test]
+    fn mount_points_lists_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let mut points = table.mount_points();
+        points.sort();
+        assert_eq!(points, ["/help", "/mem", "/res", "/work"]);
+    }
 }
