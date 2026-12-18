@@ -749,9 +749,24 @@ mod tests {
         assert_eq!(perm(false, &table.spec("/jobs-ro/job-1/kill")), 0o444);
         assert!(table.spec("/help/README.md").is_read_only());
         assert_eq!(perm(false, &table.spec("/help/README.md")), 0o444);
+        // /res is a read-write *mount* only because /res/web supports HTTP
+        // PUT write-back; /res/mcp subtrees still refuse writes provider-side.
+        assert_eq!(perm(false, &table.spec("/res/web/example")), 0o644);
         // Writable mounts advertise 0o644.
         assert_eq!(perm(false, &table.spec("/work/seed.txt")), 0o644);
         assert_eq!(perm(false, &table.spec("/mem/note")), 0o644);
+    }
+
+    #[tokio::test]
+    async fn res_mcp_writes_are_refused_provider_side() {
+        let workspace = tempfile::tempdir().unwrap();
+        let table = MountTable::new(workspace.path()).unwrap();
+        // The /res mount is read-write so /res/web can write back; MCP
+        // resources still have no write API, which surfaces as EROFS.
+        assert_eq!(
+            errno(&table.write("/res/mcp/demo/resource", b"x").await.unwrap_err()),
+            Errno::EROFS
+        );
     }
 
     #[tokio::test]
