@@ -647,7 +647,11 @@ impl MountTable {
                         backing: Backing::Remote,
                         immutable: false,
                         scope: Scope::Workspace,
-                        policy: Policy::ReadOnly,
+                        // Deliberate deviation from D7 ("remote backings are
+                        // immutable"): /res/web supports write-back via HTTP
+                        // PUT, so the mount policy is read-write. The provider
+                        // still refuses /res/mcp writes (see ResProvider).
+                        policy: Policy::ReadWrite,
                     },
                 },
             ]),
@@ -965,7 +969,10 @@ mod tests {
         assert_eq!(help.spec.policy, Policy::ReadOnly);
         let res = infos.iter().find(|info| info.point == "/res").unwrap();
         assert_eq!(res.spec.backing, Backing::Remote);
-        assert_eq!(res.spec.policy, Policy::ReadOnly);
+        assert_eq!(res.spec.policy, Policy::ReadWrite);
+        assert!(!res.spec.immutable);
+        let res_web = table.spec("/res/web/https/example.com/a");
+        assert_eq!(res_web.policy, Policy::ReadWrite);
         let mem = infos.iter().find(|info| info.point == "/mem").unwrap();
         assert_eq!(mem.spec.backing, Backing::File);
         assert_eq!(mem.spec.policy, Policy::ReadWrite);
@@ -1086,7 +1093,7 @@ mod tests {
         let (provider, path, spec) = table.resolve("/res").unwrap();
         assert_eq!(provider.scheme(), "res");
         assert_eq!(path, "");
-        assert_eq!(spec.policy, Policy::ReadOnly);
+        assert_eq!(spec.policy, Policy::ReadWrite);
         assert_eq!(spec.backing, Backing::Remote);
 
         let (provider, path, spec) = table.resolve("/mem").unwrap();
@@ -1204,13 +1211,20 @@ mod tests {
     async fn ro_rw_mounts_reject_writes_on_read_only() {
         let dir = tempfile::tempdir().unwrap();
         let table = MountTable::new(dir.path()).unwrap();
-        for path in ["/help/README.md", "/res/mcp", "/res/web"] {
+        for path in ["/help/README.md", "/res/mcp/demo/resource"] {
             let result = table.write(path, b"x").await;
             assert!(
                 matches!(result, Err(VfsError::ReadOnly { .. })),
                 "write {path}"
             );
         }
+        // /res/web is writable at the mount level. Writing to the bare
+        // web directory is still refused by the provider: there is no file
+        // URL to PUT to.
+        assert!(matches!(
+            table.write("/res/web", b"x").await,
+            Err(VfsError::NotDirectory { .. })
+        ));
     }
 
     #[tokio::test]

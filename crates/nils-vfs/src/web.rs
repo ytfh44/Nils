@@ -12,6 +12,7 @@ use crate::{Entry, EntryKind, Provider, ReadResult, Stat, VfsError, WriteResult}
 const CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Cached {
     at: Instant,
@@ -64,6 +65,40 @@ impl WebProvider {
             });
         }
         Ok(Some(format!("{scheme}://{host}/{tail}")))
+    }
+
+    /// Resolves a path to the URL a write will PUT to.
+    ///
+    /// This is the write-side counterpart of Self::target. Writing through
+    /// /res/web is the one deliberate exception to the rule that remote
+    /// backings are immutable: the remote PUT endpoint is the write API.
+    fn write_target(path: &str) -> Result<String, VfsError> {
+        let Some(url) = Self::target(path)? else {
+            return Err(VfsError::NotDirectory {
+                path: path.to_string(),
+            });
+        };
+        // target checks the host as written. Re-check the host the URL
+        // parser actually produced, so userinfo such as
+        // https://user@127.0.0.1/... cannot smuggle a private address past
+        // us before a PUT leaves the process.
+        let parsed = Url::parse(&url).map_err(|error| VfsError::Io(error.to_string()))?;
+        if !host_allowed(parsed.host_str().unwrap_or_default()) {
+            return Err(VfsError::Escape {
+                path: path.to_string(),
+            });
+        }
+        Ok(url)
+    }
+
+    fn write_failure(status: reqwest::StatusCode, url: &str) -> VfsError {
+        if matches!(status.as_u16(), 405 | 501) {
+            return VfsError::Io(format!(
+                "HTTP {} writing {url}: remote endpoint does not support PUT; copy the file to /work instead",
+                status.as_u16()
+            ));
+        }
+        VfsError::Io(format!("HTTP {} writing {url}", status.as_u16()))
     }
 
     async fn fetch(&self, url: &str) -> Result<(Vec<u8>, String), VfsError> {
@@ -167,9 +202,29 @@ impl Provider for WebProvider {
         })
     }
 
-    async fn write(&self, path: &str, _bytes: &[u8]) -> Result<WriteResult, VfsError> {
-        Err(VfsError::ReadOnly {
-            path: path.to_string(),
+    async fn write(&self, path: &str, bytes: &[u8]) -> Result<WriteResult, VfsError> {
+        let url = Self::write_target(path)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(VfsError::Io("write exceeds 10 MB".to_string()));
+        }
+        let response = self
+            .client
+            .put(&url)
+            .timeout(WRITE_TIMEOUT)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|error| VfsError::Io(format!("write {url}: {error}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Self::write_failure(status, &url));
+        }
+        // Invalidate the read cache so the next read observes the bytes just
+        // written instead of the pre-write copy.
+        self.cache.lock().unwrap().remove(&url);
+        Ok(WriteResult {
+            bytes: bytes.len(),
+            version: None,
         })
     }
 
@@ -244,5 +299,68 @@ mod tests {
                 .is_none()
         );
         assert!(WebProvider::target("web/https/127.0.0.1/x").is_err());
+    }
+
+    #[test]
+    fn write_maps_paths_to_put_urls() {
+        assert_eq!(
+            WebProvider::write_target("web/https/example.com/a/b").unwrap(),
+            "https://example.com/a/b"
+        );
+        assert!(matches!(
+            WebProvider::write_target("web/https/example.com"),
+            Err(VfsError::NotDirectory { .. })
+        ));
+        assert!(matches!(
+            WebProvider::write_target("web/https/127.0.0.1/x"),
+            Err(VfsError::Escape { .. })
+        ));
+        // Path parsing alone accepts user@127.0.0.1 as a host; the parsed
+        // URL host must still be rejected before any PUT is attempted.
+        assert!(matches!(
+            WebProvider::write_target("web/https/user@127.0.0.1/x"),
+            Err(VfsError::Escape { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_refuses_malformed_paths_without_network() {
+        let provider = WebProvider::new().unwrap();
+        for path in [
+            "web",
+            "web/https",
+            "web/https/example.com",
+            "web/ftp/example.com/x",
+        ] {
+            assert!(
+                matches!(
+                    provider.write(path, b"x").await,
+                    Err(VfsError::NotDirectory { .. }) | Err(VfsError::NotFound { .. })
+                ),
+                "{path}"
+            );
+        }
+        assert!(matches!(
+            provider.write("web/https/127.0.0.1/x", b"x").await,
+            Err(VfsError::Escape { .. })
+        ));
+    }
+
+    #[test]
+    fn unsupported_put_reports_copy_to_work() {
+        for code in [405, 501] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            let message = WebProvider::write_failure(status, "https://example.com/a").to_string();
+            assert!(message.contains(&code.to_string()), "{message}");
+            assert!(message.contains("PUT"), "{message}");
+            assert!(message.contains("/work"), "{message}");
+        }
+        let message = WebProvider::write_failure(
+            reqwest::StatusCode::from_u16(403).unwrap(),
+            "https://example.com/a",
+        )
+        .to_string();
+        assert!(message.contains("403"), "{message}");
+        assert!(!message.contains("/work"), "{message}");
     }
 }

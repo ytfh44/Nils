@@ -42,7 +42,12 @@ impl Provider for ResProvider {
             backing: Backing::Remote,
             immutable: false,
             scope: Scope::Workspace,
-            policy: Policy::ReadOnly,
+            // Deliberate deviation from D7 ("remote backings are immutable"):
+            // /res/web supports write-back via HTTP PUT, so the mount has to
+            // be read-write for the edit tool to reach WebProvider::write.
+            // Write permission is still refused per subtree in write:
+            // /res/mcp is read-only because MCP resources have no write API.
+            policy: Policy::ReadWrite,
         }
     }
 
@@ -70,8 +75,21 @@ impl Provider for ResProvider {
     }
 
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<WriteResult, VfsError> {
-        let _ = bytes;
-        Err(VfsError::ReadOnly {
+        let path = path.trim_matches('/');
+        if path == "mcp" || path.starts_with("mcp/") {
+            // MCP resources are read-only: the protocol has no resource write
+            // method, so there is nothing to PUT back. Name the escape hatch
+            // rather than reporting a bare read-only mount.
+            return Err(VfsError::ReadOnly {
+                path: format!(
+                    "{path} (MCP resources have no write API; copy the file to /work instead)"
+                ),
+            });
+        }
+        if path == "web" || path.starts_with("web/") {
+            return self.web.write(path, bytes).await;
+        }
+        Err(VfsError::NotFound {
             path: path.to_string(),
         })
     }
@@ -87,5 +105,50 @@ impl Provider for ResProvider {
         }
         let (provider, rest) = self.route(path)?;
         provider.stat(rest).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider() -> ResProvider {
+        let web = Arc::new(WebProvider::new().unwrap());
+        let mcp = Arc::new(McpProvider::new(Vec::new(), std::path::PathBuf::from(".")));
+        ResProvider::new(web, mcp)
+    }
+
+    #[test]
+    fn mount_spec_is_read_write_for_web_write_back() {
+        let spec = provider().spec();
+        assert_eq!(spec.backing, Backing::Remote);
+        assert!(!spec.immutable);
+        assert_eq!(spec.policy, Policy::ReadWrite);
+    }
+
+    #[tokio::test]
+    async fn mcp_writes_are_refused_with_guidance() {
+        let provider = provider();
+        for path in ["mcp", "mcp/demo/resource"] {
+            let error = provider.write(path, b"x").await.unwrap_err();
+            assert!(
+                matches!(error, VfsError::ReadOnly { .. }),
+                "{path}: {error:?}"
+            );
+            assert!(error.to_string().contains("/work"), "{path}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_subtree_writes_are_not_found() {
+        let provider = provider();
+        assert!(matches!(
+            provider.write("", b"x").await,
+            Err(VfsError::NotFound { .. })
+        ));
+        assert!(matches!(
+            provider.write("nope/x", b"x").await,
+            Err(VfsError::NotFound { .. })
+        ));
     }
 }
