@@ -22,6 +22,23 @@ fn init_sandbox_runtime(config: Option<&NilsConfig>) {
     };
 }
 
+/// Registers the discovered CLI tools (D23, 0005 section 6) from the
+/// loaded config and installs the process-wide registry. Best-effort: a
+/// failure warns on stderr and never blocks startup - the builtin tools
+/// are unaffected.
+fn init_cli_registry(config: Option<&NilsConfig>) {
+    let default = NilsConfig::default();
+    let config = config.unwrap_or(&default);
+    match nils_tools::register(config) {
+        Ok(registry) => {
+            nils_core::cli_registry::set_registry(registry);
+        }
+        Err(error) => {
+            eprintln!("nils: cli tool registration failed: {error}");
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "nils", version, about = "Nils coding agent harness")]
 struct Cli {
@@ -67,13 +84,17 @@ enum Command {
     Doctor,
     /// Call a broker tool over the daemon
     Tool {
-        /// The tool name (one of the nine builtins; discovered CLIs arrive
-        /// in increment 3)
+        /// The tool name: one of the nine builtins, or a discovered CLI
+        /// tool from [cli.tools.*]
         name: String,
-        /// Reserved for increment 3: subcommand/argv resolution for
-        /// discovered CLIs
+        /// Subcommand path and raw argv for a discovered CLI tool: the
+        /// tokens after the tool name, passed through to the resolved
+        /// command (e.g. `nils tool git status --short`)
         subcommand: Vec<String>,
-        /// The tool arguments as a JSON object
+        /// The tool arguments: a JSON object for the builtin tools, or a
+        /// JSON array of strings passed as raw argv for a discovered CLI
+        /// tool (e.g. `--args '["status", "--short"]'`); the two forms
+        /// combine for CLI tools (trailing tokens first)
         #[arg(long)]
         args: Option<String>,
         /// Attach the call to a session (defaults to NILS_SESSION_ID)
@@ -96,7 +117,9 @@ async fn main() -> Result<()> {
     // `--config` whose `[sandbox]` section differs from the default one, and
     // the first init wins - `run` initializes with the config it loaded.
     if !matches!(cli.command, Some(Command::Run { .. })) {
-        init_sandbox_runtime(NilsConfig::load(None).ok().as_ref());
+        let config = NilsConfig::load(None).ok();
+        init_sandbox_runtime(config.as_ref());
+        init_cli_registry(config.as_ref());
     }
     match cli.command {
         None => {
@@ -167,6 +190,7 @@ async fn run(
     anyhow::ensure!(!prompt.trim().is_empty(), "nils run requires a prompt");
     let mut config = NilsConfig::load(config_path.as_deref())?;
     init_sandbox_runtime(Some(&config));
+    init_cli_registry(Some(&config));
     if let Some(provider) = provider {
         config.provider = provider;
     }
@@ -366,28 +390,112 @@ async fn tool_command(
     workspace: Option<PathBuf>,
     json_output: bool,
 ) -> i32 {
-    if !subcommand.is_empty() {
-        eprintln!(
-            "nils tool: subcommand/argv passing is not implemented yet; it is reserved for increment 3 (discovered CLIs)"
-        );
-        eprintln!("next: pass tool arguments as a JSON object with --args");
-        return 3;
-    }
-    let args_value: Value = match args {
-        Some(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(value) if value.is_object() => value,
-            Ok(_) => {
-                eprintln!("nils tool: --args must be a JSON object");
-                eprintln!("next: pass the tool arguments as a JSON object with --args");
+    // The sandbox runtime and the discovered-CLI registry are
+    // process-wide (D22, D23); this path delegates the spawn to the
+    // daemon, but the init keeps every entry point consistent
+    // (idempotent - the first init wins). The registry drives the
+    // subcommand surface below.
+    let config = NilsConfig::load(None).ok();
+    init_sandbox_runtime(config.as_ref());
+    init_cli_registry(config.as_ref());
+
+    // The raw argv for a discovered CLI tool (D23, 0005 section 6): the
+    // trailing tokens plus the --args JSON array form (both documented
+    // in the subcommand help). Builtin (or locally unknown) tools keep
+    // the --args JSON object form.
+    let registry = nils_core::cli_registry::registry();
+    let entry = registry.and_then(|registry| registry.resolve(name));
+    let (argv, args_value) = match entry {
+        Some(_) => {
+            let mut raw_argv = subcommand.clone();
+            if let Some(raw) = &args {
+                match serde_json::from_str::<Value>(raw) {
+                    Ok(Value::Array(items)) => {
+                        for item in &items {
+                            let Some(text) = item.as_str() else {
+                                eprintln!(
+                                    "nils tool: --args array items must be strings for CLI tools"
+                                );
+                                eprintln!(
+                                    "next: pass raw argv as a JSON array of strings, or as trailing tokens after the tool name"
+                                );
+                                return 3;
+                            };
+                            raw_argv.push(text.to_string());
+                        }
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "nils tool: {name} is a discovered CLI tool; --args must be a JSON array of strings (raw argv)"
+                        );
+                        eprintln!(
+                            "next: pass raw argv as a JSON array of strings, or as trailing tokens after the tool name"
+                        );
+                        return 3;
+                    }
+                    Err(error) => {
+                        eprintln!("nils tool: invalid --args JSON: {error}");
+                        eprintln!(
+                            "next: pass raw argv as a JSON array of strings, or as trailing tokens after the tool name"
+                        );
+                        return 3;
+                    }
+                }
+            }
+            // The subcommand surface: a subcommand-bearing tool needs a
+            // subcommand (the first argv element), and an unknown one is
+            // a next-step error (0002 rule 7).
+            if let Some(entry) = &entry
+                && entry.has_subcommands()
+            {
+                match raw_argv.first() {
+                    None => {
+                        eprintln!("nils tool: {name} takes a subcommand; none given");
+                        print_subcommand_next_step(entry);
+                        return 3;
+                    }
+                    Some(first) => {
+                        if registry
+                            .and_then(|registry| registry.resolve_subcommand(name, first))
+                            .is_none()
+                        {
+                            eprintln!("nils tool: {name} has no subcommand {first:?}");
+                            print_subcommand_next_step(entry);
+                            return 3;
+                        }
+                    }
+                }
+            }
+            (Some(raw_argv), json!({}))
+        }
+        None => {
+            // Builtin (or locally unknown) tool: the trailing-token
+            // surface is builtin-free; --args stays the JSON object.
+            if !subcommand.is_empty() {
+                eprintln!(
+                    "nils tool: subcommand passing is only for discovered CLI tools ([cli.tools.*])"
+                );
+                eprintln!("next: pass tool arguments as a JSON object with --args");
                 return 3;
             }
-            Err(error) => {
-                eprintln!("nils tool: invalid --args JSON: {error}");
-                eprintln!("next: pass the tool arguments as a JSON object with --args");
-                return 3;
-            }
-        },
-        None => json!({}),
+            let args_value: Value = match args {
+                Some(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(value) if value.is_object() => value,
+                    Ok(_) => {
+                        eprintln!("nils tool: --args must be a JSON object");
+                        eprintln!("next: pass the tool arguments as a JSON object with --args");
+                        return 3;
+                    }
+                    Err(error) => {
+                        eprintln!("nils tool: invalid --args JSON: {error}");
+                        eprintln!("next: pass the tool arguments as a JSON object with --args");
+                        return 3;
+                    }
+                },
+                None => json!({}),
+            };
+            (None, args_value)
+        }
     };
     // The session comes from --session or the shell-injected environment.
     let session = session.or_else(|| std::env::var("NILS_SESSION_ID").ok());
@@ -396,10 +504,6 @@ async fn tool_command(
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(0);
-    // The sandbox runtime is process-wide (D22); this path delegates the
-    // spawn to the daemon, but the init keeps every entry point consistent
-    // (idempotent - the first init wins).
-    init_sandbox_runtime(NilsConfig::load(None).ok().as_ref());
     let tty = std::io::stdin().is_terminal();
     let cwd = std::env::current_dir().ok();
     let pid = Some(std::process::id());
@@ -431,7 +535,7 @@ async fn tool_command(
     // consistent with the existing nils/* extensions), so the call goes
     // straight out.
     let request_id = "nils-tool-call";
-    let request = json!({
+    let mut request = json!({
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "nils/tool/call",
@@ -447,6 +551,11 @@ async fn tool_command(
             "ppid": ppid,
         }
     });
+    // The raw argv rides along only for discovered CLI tools (D23): the
+    // wire shape of builtin calls stays byte-identical.
+    if let Some(argv) = &argv {
+        request["params"]["argv"] = json!(argv);
+    }
     if socket
         .send(WsMessage::Text(request.to_string().into()))
         .await
@@ -501,6 +610,17 @@ async fn tool_command(
         }
         // Any other notification is ignored.
     }
+}
+
+/// The next-step (0002 rule 7) listing the entry's known subcommands.
+fn print_subcommand_next_step(entry: &nils_core::cli_registry::CliToolEntry) {
+    let known = entry
+        .subcommands
+        .iter()
+        .map(|sub| sub.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!("next: known subcommands: {known}");
 }
 
 /// Answers one nils/tool/approval question (D21): prompts on a terminal,

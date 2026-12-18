@@ -283,7 +283,11 @@ pub async fn serve_peer(
                 );
             }
             "nils/tool/list" => {
-                reply(&tx, id, json!({ "tools": builtin_tool_list() }));
+                reply(
+                    &tx,
+                    id,
+                    tool_list_payload(nils_core::cli_registry::registry()),
+                );
             }
             "nils/tool/call" => {
                 let tool = params
@@ -294,9 +298,45 @@ pub async fn serve_peer(
                     error_reply(&tx, id, -32602, "missing tool".to_string());
                     continue;
                 }
+                // The raw argv for a discovered CLI tool (D23, 0005
+                // section 6): an array of strings. Builtin calls omit it.
+                let argv = match params.get("argv") {
+                    None => None,
+                    Some(value) if value.is_null() => None,
+                    Some(Value::Array(items)) => {
+                        let mut argv = Vec::with_capacity(items.len());
+                        let mut invalid = false;
+                        for item in items {
+                            match item.as_str() {
+                                Some(value) => argv.push(value.to_string()),
+                                None => invalid = true,
+                            }
+                        }
+                        if invalid {
+                            error_reply(
+                                &tx,
+                                id,
+                                -32602,
+                                "argv must be an array of strings".to_string(),
+                            );
+                            continue;
+                        }
+                        Some(argv)
+                    }
+                    Some(_) => {
+                        error_reply(
+                            &tx,
+                            id,
+                            -32602,
+                            "argv must be an array of strings".to_string(),
+                        );
+                        continue;
+                    }
+                };
                 let request = nils_core::broker::BrokerRequest {
                     tool: tool.to_string(),
                     args: params.get("args").cloned().unwrap_or_else(|| json!({})),
+                    argv,
                     session: params
                         .get("session")
                         .and_then(Value::as_str)
@@ -437,8 +477,41 @@ fn ns_list_payload(mounts: &MountTable, mode: Mode) -> Value {
     })
 }
 
-/// The nils/tool/list payload: the nine builtin tools with their tier and
-/// source. Increment 3 appends discovered CLI tools with source "cli".
+/// The nils/tool/list result: the nine builtin tools with their tier and
+/// source, plus the discovered CLI tools (D23, 0005 section 6) when the
+/// process-wide registry holds entries. The builtin entries are unchanged;
+/// the cli entries carry their tier, subcommands, and description (the
+/// shape is extensible). Discovered CLIs never enter the model schema
+/// list - this wire surface and the help tool are the discovery
+/// surfaces.
+fn tool_list_payload(registry: Option<&nils_core::cli_registry::CliToolRegistry>) -> Value {
+    let mut tools = builtin_tool_list();
+    if let Some(registry) = registry {
+        tools.extend(registry.entries.iter().map(cli_tool_entry_json));
+    }
+    json!({ "tools": tools })
+}
+
+/// One discovered CLI tool for `nils/tool/list` (D23).
+fn cli_tool_entry_json(entry: &nils_core::cli_registry::CliToolEntry) -> Value {
+    json!({
+        "name": entry.name,
+        "tier": entry.effective_tier(),
+        "source": "cli",
+        "subcommands": entry
+            .subcommands
+            .iter()
+            .map(|sub| json!({
+                "name": sub.name,
+                "summary": sub.summary,
+            }))
+            .collect::<Vec<_>>(),
+        "description": entry.description,
+    })
+}
+
+/// The builtin half of the nils/tool/list payload: the nine builtin tools
+/// with their tier and source.
 fn builtin_tool_list() -> Vec<Value> {
     use nils_core::approval::{ToolTier, classify};
     nils_core::broker::BUILTIN_TOOLS
@@ -880,5 +953,142 @@ mod tests {
         assert_eq!(tools[0]["name"], json!("read"));
         assert_eq!(tools[0]["tier"], json!("read"));
         assert_eq!(tools[0]["source"], json!("builtin"));
+    }
+
+    /// The nils/tool/list payload appends the discovered CLI entries
+    /// (D23, 0005 section 6) when the registry holds them, with their
+    /// tier, subcommands, and description; the builtin entries stay
+    /// unchanged. The registry slot is process-wide and first-init-wins,
+    /// so this test exercises the payload builder with a locally built
+    /// registry instead of installing one.
+    #[test]
+    fn tool_list_payload_includes_cli_entries() {
+        let entry = nils_core::cli_registry::CliToolEntry {
+            name: "demo".to_string(),
+            command: std::path::PathBuf::from("/usr/bin/demo"),
+            args_prefix: Vec::new(),
+            subcommands: vec![
+                nils_core::cli_registry::CliSubcommand {
+                    name: "sub-one".to_string(),
+                    summary: Some("does alpha things".to_string()),
+                },
+                nils_core::cli_registry::CliSubcommand {
+                    name: "sub-two".to_string(),
+                    summary: None,
+                },
+            ],
+            tier: nils_core::cli_registry::TierString::parse("write"),
+            description: Some("the demo tool".to_string()),
+            pin: Some("deadbeef".to_string()),
+        };
+        let registry = nils_core::cli_registry::CliToolRegistry::new(vec![entry]);
+
+        // No registry: the nine builtins, byte-identical to the baseline.
+        let payload = tool_list_payload(None);
+        let tools = payload["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 9, "{payload}");
+        for tool in tools {
+            assert_eq!(tool["source"], json!("builtin"));
+        }
+
+        // With the registry: the builtin nine plus the cli entry.
+        let payload = tool_list_payload(Some(&registry));
+        let tools = payload["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10, "{payload}");
+        let cli = tools
+            .iter()
+            .find(|tool| tool["source"] == json!("cli"))
+            .expect("the cli entry");
+        assert_eq!(cli["name"], json!("demo"));
+        assert_eq!(cli["tier"], json!("write"));
+        assert_eq!(cli["description"], json!("the demo tool"));
+        let subcommands = cli["subcommands"].as_array().unwrap();
+        assert_eq!(subcommands.len(), 2);
+        assert_eq!(subcommands[0]["name"], json!("sub-one"));
+        assert_eq!(subcommands[0]["summary"], json!("does alpha things"));
+        assert_eq!(subcommands[1]["name"], json!("sub-two"));
+        assert!(subcommands[1]["summary"].is_null());
+        // The builtin entries are unchanged by the addition.
+        assert_eq!(tools[0]["name"], json!("read"));
+        assert_eq!(tools[0]["source"], json!("builtin"));
+    }
+
+    /// The argv parameter reaches the broker (D23): an unknown tool name
+    /// with argv keeps the existing error path - the parameter plumbing
+    /// itself never breaks the call. The process-wide registry is not
+    /// installed in this test binary (the builtin-count assertions above
+    /// depend on that), so the registry lookup misses and the call falls
+    /// through to the builtin error path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_call_accepts_argv_for_an_unknown_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(mock_agent(dir.path().join("state")));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+        let sessions = SessionRegistry::default();
+        let broker = Arc::new(BrokerRouter::new(sessions.clone()));
+        let peer =
+            tokio::spawn(
+                async move { serve_peer(agent, &mut incoming_rx, tx, sessions, broker).await },
+            );
+        incoming_tx
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "nils/tool/call",
+                "params": {
+                    "tool": "demo",
+                    "argv": ["sub-one", "x"]
+                }
+            }))
+            .unwrap();
+        drop(incoming_tx);
+        peer.await.unwrap().unwrap();
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response["id"], json!(9));
+        assert_eq!(response["result"]["status"], json!("error"), "{response}");
+        assert!(
+            response["result"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown tool"),
+            "{response}"
+        );
+    }
+
+    /// A malformed argv (not an array of strings) is rejected at the
+    /// protocol level with an invalid-params error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_call_rejects_malformed_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(mock_agent(dir.path().join("state")));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+        let sessions = SessionRegistry::default();
+        let broker = Arc::new(BrokerRouter::new(sessions.clone()));
+        let peer =
+            tokio::spawn(
+                async move { serve_peer(agent, &mut incoming_rx, tx, sessions, broker).await },
+            );
+        incoming_tx
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "nils/tool/call",
+                "params": {
+                    "tool": "demo",
+                    "argv": "sub-one"
+                }
+            }))
+            .unwrap();
+        drop(incoming_tx);
+        peer.await.unwrap().unwrap();
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response["id"], json!(10));
+        assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            json!("argv must be an array of strings")
+        );
     }
 }

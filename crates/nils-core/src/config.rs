@@ -73,6 +73,11 @@ pub struct NilsConfig {
     /// children. Absent config means enabled + host network (strictly
     /// additive: a config written before the section existed keeps working).
     pub sandbox: SandboxConfig,
+    /// The `[cli]` section (D23, 0005 section 6): discovered CLI tools
+    /// under `[cli.tools.<name>]` the daemon registers as broker tools.
+    /// Absent config means no discovered tools (strictly additive).
+    #[serde(default)]
+    pub cli: CliConfig,
 }
 
 impl Default for NilsConfig {
@@ -85,6 +90,7 @@ impl Default for NilsConfig {
             mcp: McpConfig::default(),
             ui: UiConfig::default(),
             sandbox: SandboxConfig::default(),
+            cli: CliConfig::default(),
         }
     }
 }
@@ -203,6 +209,75 @@ pub struct UiConfig {
 pub struct ProviderConfig {
     pub api_key_env: Option<String>,
     pub base_url: Option<String>,
+}
+
+/// The `[cli]` config section (D23, 0005 section 6): the discovered CLI
+/// tools under `[cli.tools.<name>]`. The section struct follows the
+/// [`SandboxConfig`] pattern: an intermediate struct keeps the nested
+/// `tools` table of the authoritative TOML surface parseable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CliConfig {
+    /// The `[cli.tools.<name>]` entries, keyed by tool name.
+    pub tools: HashMap<String, CliToolConfig>,
+}
+
+/// One `[cli.tools.<name>]` entry (D23, 0005 section 6): a discovered CLI
+/// tool the daemon registers as a broker tool.
+///
+/// The tier is validated at parse time: only "read", "write", and "exec"
+/// are accepted, and anything else is a parse error with a clear message
+/// (the same hand-written deserializer pattern [`ApprovalConfig`] uses).
+#[derive(Debug, Clone, Serialize)]
+pub struct CliToolConfig {
+    /// The command to resolve: an absolute path or a PATH name.
+    pub command: String,
+    /// Arguments inserted before every invocation (e.g. global flags).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The approval tier override; absent means exec (the safe default).
+    pub tier: Option<String>,
+    /// The description override surfaced by help and `nils/tool/list`.
+    pub description: Option<String>,
+    /// The sha256 pin override; absent means the registration-time hash of
+    /// the resolved binary is recorded instead (0005 section 6).
+    pub pin: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for CliToolConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            command: String,
+            #[serde(default)]
+            args: Vec<String>,
+            #[serde(default)]
+            tier: Option<String>,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default)]
+            pin: Option<String>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        if let Some(tier) = &raw.tier
+            && !matches!(tier.as_str(), "read" | "write" | "exec")
+        {
+            return Err(de::Error::custom(format!(
+                "invalid cli tool tier {tier:?}: expected one of read, write, exec"
+            )));
+        }
+        Ok(Self {
+            command: raw.command,
+            args: raw.args,
+            tier: raw.tier,
+            description: raw.description,
+            pin: raw.pin,
+        })
+    }
 }
 
 impl NilsConfig {
@@ -377,5 +452,76 @@ enabled = false
         .unwrap();
         assert!(!config.sandbox.enabled);
         assert_eq!(config.sandbox.network, SandboxNetwork::Host);
+    }
+
+    #[test]
+    fn absent_cli_tools_section_defaults_to_empty() {
+        // Strictly additive: a config without [cli.tools.*] parses, and no
+        // discovered tools exist (the builtin-only baseline).
+        let config: NilsConfig = toml::from_str(
+            r#"
+provider = "mock"
+model = "mock"
+"#,
+        )
+        .unwrap();
+        assert!(config.cli.tools.is_empty());
+    }
+
+    #[test]
+    fn cli_tools_entry_parses() {
+        let config: NilsConfig = toml::from_str(
+            r#"
+provider = "mock"
+model = "mock"
+
+[cli.tools.demo]
+command = "demo"
+args = ["--verbose"]
+tier = "write"
+description = "the demo tool"
+pin = "abc123"
+
+[cli.tools.minimal]
+command = "/usr/bin/jq"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.cli.tools.len(), 2);
+        let demo = &config.cli.tools["demo"];
+        assert_eq!(demo.command, "demo");
+        assert_eq!(demo.args, vec!["--verbose"]);
+        assert_eq!(demo.tier.as_deref(), Some("write"));
+        assert_eq!(demo.description.as_deref(), Some("the demo tool"));
+        assert_eq!(demo.pin.as_deref(), Some("abc123"));
+        // Every field except `command` is optional: the minimal entry keeps
+        // its serde defaults.
+        let minimal = &config.cli.tools["minimal"];
+        assert_eq!(minimal.command, "/usr/bin/jq");
+        assert!(minimal.args.is_empty());
+        assert_eq!(minimal.tier, None);
+        assert_eq!(minimal.description, None);
+        assert_eq!(minimal.pin, None);
+    }
+
+    #[test]
+    fn invalid_cli_tool_tier_is_a_parse_error() {
+        let error = toml::from_str::<NilsConfig>(
+            r#"
+[cli.tools.demo]
+command = "demo"
+tier = "superuser"
+"#,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("invalid cli tool tier"),
+            "the message names the problem: {message}"
+        );
+        assert!(
+            message.contains("read, write, exec"),
+            "the message names the accepted values: {message}"
+        );
     }
 }

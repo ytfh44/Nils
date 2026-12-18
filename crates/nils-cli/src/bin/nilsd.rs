@@ -14,6 +14,18 @@ async fn main() -> Result<()> {
     // is then contained; the daemon itself stays unsandboxed (it is the
     // enforcer, 0005 section 5.3).
     nils_sandbox::SandboxRuntime::try_init(&config.sandbox);
+    // Discovered CLI tools (D23, 0005 section 6): register the
+    // [cli.tools.*] entries and install the process-wide registry. Best-
+    // effort: a failure warns and never blocks serving - the builtin
+    // tools are unaffected.
+    match nils_tools::register(&config) {
+        Ok(registry) => {
+            nils_core::cli_registry::set_registry(registry);
+        }
+        Err(error) => {
+            eprintln!("nilsd: cli tool registration failed: {error}");
+        }
+    }
     // One daemon per user (D5): a nils mount present at a fresh start
     // belongs to a dead previous daemon, so sweep it before serving (D18).
     sweep_stale(&state_dir());

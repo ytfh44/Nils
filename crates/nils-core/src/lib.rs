@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod approval;
 pub mod broker;
+pub mod cli_registry;
 pub mod config;
 pub mod effect;
 pub mod estimator;
@@ -21,6 +22,7 @@ pub use broker::{
     ApprovalRequest, BUILTIN_TOOLS, BrokerApproval, BrokerOutcome, BrokerRequest, NilsBroker,
     NoApprovalChannel,
 };
+pub use cli_registry::{CliSubcommand, CliToolEntry, CliToolRegistry, TierString};
 pub use config::{
     ApprovalAction, ApprovalConfig, ApprovalDecision, ApprovalMatrix, ApprovalMode, ApprovalTier,
     ApprovalTiers, NilsConfig,

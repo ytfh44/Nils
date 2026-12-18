@@ -2163,6 +2163,7 @@ dependencies = [
  "nils-acp",
  "nils-core",
  "nils-sandbox",
+ "nils-tools",
  "nils-tui",
  "nils-vfs",
  "serde_json",
@@ -2194,6 +2195,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -2246,6 +2248,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

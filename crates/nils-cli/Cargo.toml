@@ -21,6 +21,7 @@ path = "src/bin/nilsd.rs"
 nils-core = { path = "../nils-core" }
 nils-vfs = { path = "../nils-vfs" }
 nils-sandbox = { path = "../nils-sandbox" }
+nils-tools = { path = "../nils-tools" }
 nils-acp = { path = "../nils-acp" }
 nils-tui = { path = "../nils-tui" }
 anyhow.workspace = true

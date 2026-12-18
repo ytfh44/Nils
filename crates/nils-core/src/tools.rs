@@ -612,7 +612,7 @@ async fn shell_background(session: &NilsSession, command: &str) -> Result<String
 /// The shell's working directory (0005 section 3.3): `ns/work` inside the
 /// FUSE projection in [`nils_vfs::Mode::Fuse`], the host workspace in
 /// [`nils_vfs::Mode::Vfs`] (today's behavior verbatim).
-fn shell_cwd(session: &NilsSession) -> PathBuf {
+pub(crate) fn shell_cwd(session: &NilsSession) -> PathBuf {
     match session.ns_mode {
         nils_vfs::Mode::Fuse => session
             .ns_root
@@ -627,7 +627,7 @@ fn shell_cwd(session: &NilsSession) -> PathBuf {
 /// LANG, TERM) plus the broker identity variables (0005 sections 3.3 and
 /// 4.4): `NILS_SESSION_ID` attaches broker calls to the session's world,
 /// `NILS_BROKER_DEPTH=1` guards the broker against nested-shell recursion.
-fn shell_env(session: &NilsSession) -> Vec<(String, String)> {
+pub(crate) fn shell_env(session: &NilsSession) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(key, _)| matches!(key.as_str(), "HOME" | "PATH" | "USER" | "LANG" | "TERM"))
         .collect();
@@ -688,7 +688,7 @@ fn ns(session: &NilsSession) -> String {
     lines.join("\n")
 }
 
-fn truncate_bytes(text: &str, max: usize) -> String {
+pub(crate) fn truncate_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
@@ -726,12 +726,31 @@ fn help(session: &NilsSession) -> String {
         })
         .filter(|docs| !docs.is_empty())
         .unwrap_or_else(|| "(none)".to_string());
-    format!(
+    let mut output = format!(
         "Nils tools:\nread, write, ls, grep, glob, shell, ns, help\n\nMounts:\n{mounts}\n\n\
          Documents:\n{docs}\n\n\
          /work is the workspace, /mem is session memory, /res holds read-only resources, \
          /help has generated documentation."
-    )
+    );
+    // Discovered CLI tools (D23, 0005 section 6): the help tool is one of
+    // the two discovery surfaces (the other is `nils/tool/list`). Strictly
+    // additive: without [cli.tools.*] config the registry is empty and the
+    // output is byte-identical to the builtin-only baseline.
+    if let Some(line) = cli_tools_line() {
+        output.push_str("\n\n");
+        output.push_str(&line);
+    }
+    output
+}
+
+/// The "cli tools: ..." help line, when the process-wide registry holds
+/// entries (D23). `None` when the registry is absent or empty.
+fn cli_tools_line() -> Option<String> {
+    let registry = crate::cli_registry::registry()?;
+    if registry.is_empty() {
+        return None;
+    }
+    Some(format!("cli tools: {}", registry.summary()))
 }
 
 #[cfg(test)]
@@ -951,6 +970,33 @@ mod tests {
             text.contains("read, write, ls, grep, glob, shell, ns, help"),
             "the help tool lists ns among the tools: {text}"
         );
+    }
+
+    /// The help tool appends the "cli tools: ..." discovery line exactly
+    /// when the process-wide registry is non-empty (D23, 0005 section 6).
+    /// The registry slot is first-init-wins, so the assertion reads the
+    /// live state instead of assuming one: the output and the registry can
+    /// never disagree.
+    #[test]
+    fn help_output_matches_the_cli_registry_state() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        let text = help(&session);
+        match crate::cli_registry::registry() {
+            Some(registry) if !registry.is_empty() => {
+                assert!(text.contains("cli tools: "), "the line appears: {text}");
+                assert!(
+                    text.contains(&registry.summary()),
+                    "the line carries the registry summary: {text}"
+                );
+            }
+            _ => {
+                assert!(
+                    !text.contains("cli tools:"),
+                    "no registry means no line: {text}"
+                );
+            }
+        }
     }
 
     #[test]
