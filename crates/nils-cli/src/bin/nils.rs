@@ -220,26 +220,40 @@ fn doctor() -> Result<()> {
             );
         }
     }
+    let fuse_available = std::path::Path::new("/dev/fuse").exists();
     println!(
         "fuse     : {}",
-        if std::path::Path::new("/dev/fuse").exists() {
+        if fuse_available {
             "available"
         } else {
             "missing (degraded tool-level VFS)"
         }
     );
+    let fusermount_available = std::process::Command::new("fusermount3")
+        .arg("--version")
+        .output()
+        .is_ok();
     println!(
         "fusermount: {}",
-        if std::process::Command::new("fusermount3")
-            .arg("--version")
-            .output()
-            .is_ok()
-        {
+        if fusermount_available {
             "available"
         } else {
             "missing"
         }
     );
+    // Namespace mode (D10/D18): the doctor probes the environment rather
+    // than a live session, so the mode is what a new session would resolve.
+    let (mode, degraded) = if fuse_available && fusermount_available {
+        ("fuse", None)
+    } else if !fuse_available {
+        ("vfs", Some("/dev/fuse missing"))
+    } else {
+        ("vfs", Some("fusermount3 missing"))
+    };
+    println!("mode     : {mode}");
+    if let Some(reason) = degraded {
+        println!("degraded : {reason}");
+    }
     println!(
         "git      : {}",
         std::process::Command::new("git")

@@ -33,6 +33,10 @@ pub struct App {
     quit: bool,
     pending: Option<PendingPermission>,
     diff_request: Option<u64>,
+    /// The session's namespace mode ("fuse"/"vfs"), from `nils/ns/list`.
+    mode: Option<String>,
+    /// The in-flight `nils/ns/list` request id.
+    ns_request: Option<u64>,
     next_id: u64,
 }
 
@@ -48,6 +52,8 @@ impl App {
             quit: false,
             pending: None,
             diff_request: None,
+            mode: None,
+            ns_request: None,
             next_id: 3,
         }
     }
@@ -64,6 +70,26 @@ impl App {
 
     fn send(&self, out: &mpsc::UnboundedSender<Value>, value: Value) {
         let _ = out.send(value);
+    }
+
+    /// Asks the daemon for the session's namespace mode (D18) so the
+    /// status area can show whether the session runs Fuse or Vfs.
+    fn request_mode(&mut self, out: &mpsc::UnboundedSender<Value>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.ns_request = Some(id);
+        self.send(
+            out,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "nils/ns/list",
+                "params": { "sessionId": session }
+            }),
+        );
     }
 
     fn handle_network(&mut self, message: Value, out: &mpsc::UnboundedSender<Value>) {
@@ -146,6 +172,7 @@ impl App {
                     Some(session) => format!("session {}", &session[..session.len().min(12)]),
                     None => "no session".to_string(),
                 };
+                self.request_mode(out);
             }
             Some(_) if message.pointer("/result/sessionId").is_some() => {
                 self.session = message
@@ -157,6 +184,7 @@ impl App {
                     Some(session) => format!("session {}", &session[..session.len().min(12)]),
                     None => "no session".to_string(),
                 };
+                self.request_mode(out);
             }
             Some(id) if Some(id) == self.diff_request => {
                 self.diff_request = None;
@@ -167,6 +195,13 @@ impl App {
                 }
                 self.busy = false;
                 self.status = "ready".to_string();
+            }
+            Some(id) if Some(id) == self.ns_request => {
+                self.ns_request = None;
+                self.mode = message
+                    .pointer("/result/mode")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
             }
             Some(id) if id >= 3 => {
                 self.busy = false;
@@ -315,8 +350,13 @@ impl App {
                 Constraint::Length(3),
             ])
             .split(area);
+        let mode = self
+            .mode
+            .as_deref()
+            .map(|mode| format!(" · {mode}"))
+            .unwrap_or_default();
         let status = format!(
-            "nils · {} · {} · {}",
+            "nils · {} · {}{mode} · {}",
             self.model,
             self.status,
             if self.busy { "busy" } else { "idle" }

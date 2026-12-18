@@ -9,6 +9,7 @@ use rmcp::model::{
 };
 use serde_json::{Value, json};
 
+use crate::jobs::SpawnSpec;
 use crate::session::NilsSession;
 
 pub struct NilsToolProvider;
@@ -126,6 +127,15 @@ fn definitions() -> Vec<Tool> {
             }),
         ),
         tool(
+            "ns",
+            "Show the session namespace: mode, generation, and every mount's spec.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "help",
             "Describe the available Nils tools and mounts.",
             json!({
@@ -159,6 +169,7 @@ impl ToolProvider<NilsSession> for NilsToolProvider {
             "grep" => grep(session, &args).await,
             "glob" => glob(session, &args).await,
             "shell" => shell(session, &args).await,
+            "ns" => Ok(ns(session)),
             "help" => Ok(help(session)),
             other => Err(ErrorData::invalid_params(
                 format!("unknown tool {other}"),
@@ -482,14 +493,10 @@ async fn shell(session: &NilsSession, args: &JsonObject) -> Result<String, Error
     process
         .arg("-c")
         .arg(&command)
-        .current_dir(&session.workspace)
+        .current_dir(shell_cwd(session))
         .kill_on_drop(true)
         .env_clear()
-        .envs(
-            std::env::vars().filter(|(key, _)| {
-                matches!(key.as_str(), "HOME" | "PATH" | "USER" | "LANG" | "TERM")
-            }),
-        );
+        .envs(shell_env(session));
     let output = tokio::time::timeout(std::time::Duration::from_secs(timeout), process.output())
         .await
         .map_err(|_| {
@@ -519,18 +526,18 @@ async fn shell(session: &NilsSession, args: &JsonObject) -> Result<String, Error
 
 /// Starts a managed job instead of waiting for the command to finish.
 ///
-/// `JobRegistry::spawn_shell` has no cwd or environment hooks (jobs.rs is
-/// outside this change), so the session workspace is applied with a `cd`
-/// prefix. The managed job therefore inherits the daemon environment
-/// instead of the filtered foreground environment.
+/// The job runs with the same cwd rule and filtered environment as the
+/// foreground shell (D25): `spawn_with` injects them, so the `cd` prefix
+/// workaround is gone and the job no longer inherits the daemon
+/// environment.
 async fn shell_background(session: &NilsSession, command: &str) -> Result<String, ErrorData> {
-    let managed = format!(
-        "cd -- {} && {{\n{command}\n}}",
-        shell_quote(&session.workspace.to_string_lossy())
-    );
     let id = session
         .jobs
-        .spawn_shell(managed)
+        .spawn_with(SpawnSpec {
+            command: command.to_string(),
+            cwd: Some(shell_cwd(session)),
+            env: shell_env(session),
+        })
         .await
         .map_err(|error| ErrorData::internal_error(format!("spawn: {error}"), None))?;
     let status = session
@@ -543,8 +550,83 @@ async fn shell_background(session: &NilsSession, command: &str) -> Result<String
     ))
 }
 
-fn shell_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', "'\\''"))
+/// The shell's working directory (0005 section 3.3): `ns/work` inside the
+/// FUSE projection in [`nils_vfs::Mode::Fuse`], the host workspace in
+/// [`nils_vfs::Mode::Vfs`] (today's behavior verbatim).
+fn shell_cwd(session: &NilsSession) -> PathBuf {
+    match session.ns_mode {
+        nils_vfs::Mode::Fuse => session
+            .ns_root
+            .as_deref()
+            .unwrap_or(&session.workspace)
+            .join("work"),
+        nils_vfs::Mode::Vfs => session.workspace.clone(),
+    }
+}
+
+/// The shell's environment: the historical filtered set (HOME, PATH, USER,
+/// LANG, TERM) plus the broker identity variables (0005 sections 3.3 and
+/// 4.4): `NILS_SESSION_ID` attaches broker calls to the session's world,
+/// `NILS_BROKER_DEPTH=1` guards the broker against nested-shell recursion.
+fn shell_env(session: &NilsSession) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| matches!(key.as_str(), "HOME" | "PATH" | "USER" | "LANG" | "TERM"))
+        .collect();
+    env.push(("NILS_SESSION_ID".to_string(), session.id.clone()));
+    env.push(("NILS_BROKER_DEPTH".to_string(), "1".to_string()));
+    env
+}
+
+fn policy_name(policy: nils_vfs::Policy) -> &'static str {
+    match policy {
+        nils_vfs::Policy::ReadOnly => "ro",
+        nils_vfs::Policy::ReadWrite => "rw",
+    }
+}
+
+fn backing_name(backing: nils_vfs::Backing) -> &'static str {
+    match backing {
+        nils_vfs::Backing::File => "file",
+        nils_vfs::Backing::Virtual => "virtual",
+        nils_vfs::Backing::Remote => "remote",
+        nils_vfs::Backing::Device => "device",
+    }
+}
+
+fn scope_name(scope: nils_vfs::Scope) -> &'static str {
+    match scope {
+        nils_vfs::Scope::Workspace => "workspace",
+        nils_vfs::Scope::Sandbox => "sandbox",
+        nils_vfs::Scope::Coordination => "coordination",
+    }
+}
+
+/// The `ns` tool (D19): mode, generation, and every mount with the same
+/// field set the ACP `nils/ns/list` extension serializes. Read tier;
+/// `classify` already maps `ns` to it.
+fn ns(session: &NilsSession) -> String {
+    let mut lines = vec![
+        format!("mode: {}", session.ns_mode.as_str()),
+        format!("generation: {}", session.mounts.generation()),
+    ];
+    if session.ns_mode == nils_vfs::Mode::Vfs
+        && let Some(reason) = &session.ns_degraded
+    {
+        lines.push(format!("degraded: {reason}"));
+    }
+    for mount in session.mounts.list() {
+        let spec = mount.spec;
+        lines.push(format!(
+            "{} {} backing={} immutable={} scope={} policy={}",
+            mount.point,
+            mount.scheme,
+            backing_name(spec.backing),
+            spec.immutable,
+            scope_name(spec.scope),
+            policy_name(spec.policy),
+        ));
+    }
+    lines.join("\n")
 }
 
 fn truncate_bytes(text: &str, max: usize) -> String {
@@ -586,7 +668,7 @@ fn help(session: &NilsSession) -> String {
         .filter(|docs| !docs.is_empty())
         .unwrap_or_else(|| "(none)".to_string());
     format!(
-        "Nils tools:\nread, write, ls, grep, glob, shell, help\n\nMounts:\n{mounts}\n\n\
+        "Nils tools:\nread, write, ls, grep, glob, shell, ns, help\n\nMounts:\n{mounts}\n\n\
          Documents:\n{docs}\n\n\
          /work is the workspace, /mem is session memory, /res holds read-only resources, \
          /help has generated documentation."
@@ -633,6 +715,7 @@ mod tests {
             "test-provider",
             "test-model",
             crate::config::ApprovalMode::Ask,
+            crate::namespace::NamespaceState::vfs(None),
         )
     }
 
@@ -804,6 +887,10 @@ mod tests {
                 "/help/tools.md: read, write, ls, grep, glob, shell, help: local tools (M1)"
             ),
             "{text}"
+        );
+        assert!(
+            text.contains("read, write, ls, grep, glob, shell, ns, help"),
+            "the help tool lists ns among the tools: {text}"
         );
     }
 
@@ -1186,5 +1273,157 @@ mod tests {
         .expect("read cancelled status");
         assert!(cancelled.contains("status: cancelled"), "{cancelled}");
         assert!(session.jobs.status(ids[0]).unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn ns_tool_reports_mode_generation_and_every_mount() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        let text = ns(&session);
+        assert!(text.contains("mode: vfs"), "{text}");
+        assert!(text.contains("generation: "), "{text}");
+        // The five mounts with the same field set as the ACP
+        // nils/ns/list serialization.
+        assert!(
+            text.contains("/work local backing=file immutable=false scope=workspace policy=rw"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/mem mem backing=file immutable=false scope=workspace policy=rw"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/help help backing=virtual immutable=false scope=workspace policy=ro"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/res res backing=remote immutable=false scope=workspace policy=rw"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/proc proc backing=device immutable=false scope=workspace policy=rw"),
+            "{text}"
+        );
+        // A degraded Vfs session reports the reason.
+        let mounts = Arc::new(nils_vfs::MountTable::new(&workspace.path).unwrap());
+        let degraded = NilsSession::new(
+            "tools-test-degraded",
+            workspace.path.clone(),
+            mounts,
+            "test-provider",
+            "test-model",
+            crate::config::ApprovalMode::Ask,
+            crate::namespace::NamespaceState::vfs(Some("/dev/fuse missing".to_string())),
+        );
+        let text = ns(&degraded);
+        assert!(text.contains("degraded: /dev/fuse missing"), "{text}");
+    }
+
+    #[test]
+    fn ns_schema_takes_no_arguments() {
+        let tools = definitions();
+        let ns_tool = tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == "ns")
+            .expect("ns tool is defined");
+        let properties = ns_tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("ns schema has properties");
+        assert!(properties.is_empty());
+        assert_eq!(
+            ns_tool.input_schema.get("additionalProperties"),
+            Some(&json!(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_shell_cwd_is_workspace_and_env_carries_broker_vars() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        let text = shell(
+            &session,
+            &object(&[(
+                "command",
+                json!("pwd -P; echo $NILS_SESSION_ID/$NILS_BROKER_DEPTH"),
+            )]),
+        )
+        .await
+        .expect("foreground shell runs");
+        let expected = workspace
+            .path
+            .canonicalize()
+            .expect("canonicalize workspace");
+        assert!(
+            text.contains(&expected.to_string_lossy().to_string()),
+            "Vfs cwd is the workspace: {text}"
+        );
+        assert!(text.contains("tools-test/1"), "broker env: {text}");
+    }
+
+    /// In Fuse mode the shell's cwd is `ns/work` and the broker env vars
+    /// are set (0005 section 3.3). Skipped without /dev/fuse.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn foreground_shell_cwd_is_ns_work_in_fuse_mode() {
+        if !Path::new("/dev/fuse").exists() {
+            return;
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let workspace = TempWorkspace::new();
+        let ns_root = std::env::temp_dir().join(format!(
+            "nils-core-tools-fuse-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&ns_root);
+        std::fs::create_dir_all(&ns_root).unwrap();
+        let registry = crate::namespace::NamespaceRegistry::new();
+        let mounts = Arc::new(nils_vfs::MountTable::new(&workspace.path).expect("mount table"));
+        let state = registry.ensure("fuse-tools-test", mounts.clone(), ns_root.clone());
+        if state.mode != nils_vfs::Mode::Fuse {
+            // Restricted environment: the mount did not come up.
+            let _ = std::fs::remove_dir_all(&ns_root);
+            return;
+        }
+        let session = NilsSession::new(
+            "fuse-tools-test",
+            workspace.path.clone(),
+            mounts,
+            "test-provider",
+            "test-model",
+            crate::config::ApprovalMode::Ask,
+            state,
+        );
+        let text = shell(
+            &session,
+            &object(&[(
+                "command",
+                json!("pwd -P; echo $NILS_SESSION_ID/$NILS_BROKER_DEPTH"),
+            )]),
+        )
+        .await
+        .expect("foreground shell runs");
+        let expected_work = session
+            .ns_root
+            .as_ref()
+            .unwrap()
+            .join("work")
+            .canonicalize()
+            .expect("canonicalize ns/work");
+        assert!(
+            text.contains(&expected_work.to_string_lossy().to_string()),
+            "Fuse cwd is ns/work: {text}"
+        );
+        assert!(text.contains("fuse-tools-test/1"), "broker env: {text}");
+        assert!(
+            matches!(
+                registry.unmount("fuse-tools-test"),
+                crate::namespace::UnmountOutcome::Unmounted
+            ),
+            "the mount is released"
+        );
+        let _ = std::fs::remove_dir_all(&ns_root);
     }
 }

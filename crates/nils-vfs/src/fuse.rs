@@ -623,6 +623,49 @@ impl FuseMount {
     pub fn mountpoint(&self) -> &Path {
         &self.mountpoint
     }
+
+    /// Unmounts the filesystem and ends the session, consuming the handle.
+    ///
+    /// The first attempt is the fuser session's own `umount_and_join`; if
+    /// that fails (for example `EBUSY` while a shell still runs inside the
+    /// mount) the fallback drives `fusermount3 -u` directly. A mountpoint
+    /// that is no longer a mountpoint counts as success: the mount is
+    /// already gone.
+    pub fn unmount(self) -> std::io::Result<()> {
+        let mountpoint = self.mountpoint.clone();
+        match self._session.umount_and_join() {
+            Ok(()) => Ok(()),
+            Err(error) => unmount_fallback(&mountpoint, error),
+        }
+    }
+}
+
+/// Drives `fusermount3 -u` directly after the fuser session's own unmount
+/// failed. A mountpoint the helper does not know ("entry for ... not found
+/// in /etc/mtab", "not a mountpoint") means the mount is already gone,
+/// which a best-effort unmount treats as success.
+fn unmount_fallback(mountpoint: &Path, first: std::io::Error) -> std::io::Result<()> {
+    match std::process::Command::new("fusermount3")
+        .arg("-u")
+        .arg(mountpoint)
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if message.contains("not found in") || message.contains("not a mountpoint") {
+                return Ok(());
+            }
+            Err(std::io::Error::new(
+                first.kind(),
+                format!("{first}; fusermount3 -u: {message}"),
+            ))
+        }
+        Err(error) => Err(std::io::Error::new(
+            first.kind(),
+            format!("{first}; fusermount3 -u: {error}"),
+        )),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -862,5 +905,48 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "job-1");
         assert_eq!(listed[0].kind, EntryKind::Directory);
+    }
+
+    /// `FuseMount::unmount` consumes the handle and releases the kernel
+    /// mount; the mountpoint survives as an empty directory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unmount_releases_the_mount() {
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let table = Arc::new(MountTable::new(workspace.path()).unwrap());
+        let mountdir = tempfile::tempdir().unwrap();
+        let mountpoint = mountdir.path().join("mnt");
+        let Ok(mount) = FuseMount::mount(table, &mountpoint) else {
+            return;
+        };
+        // The projection is live before the unmount.
+        assert!(mountpoint.join("work").is_dir());
+        mount.unmount().expect("unmount succeeds");
+        // The mountpoint survives as an empty directory: the filesystem is
+        // gone from the kernel's mount table.
+        assert!(
+            mountpoint.read_dir().unwrap().next().is_none(),
+            "the mountpoint is empty after unmount"
+        );
+    }
+
+    /// The fallback treats a mountpoint that is no longer a mountpoint
+    /// ("already unmounted") as success.
+    #[test]
+    fn unmount_fallback_treats_a_gone_mount_as_success() {
+        if std::process::Command::new("fusermount3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mountpoint = dir.path().join("never-mounted");
+        std::fs::create_dir(&mountpoint).unwrap();
+        let first = std::io::Error::other("probe failure");
+        unmount_fallback(&mountpoint, first).expect("already unmounted is success");
     }
 }

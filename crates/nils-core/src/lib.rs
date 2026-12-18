@@ -7,6 +7,7 @@ pub mod effect;
 pub mod estimator;
 pub mod jobs;
 pub mod machine;
+pub mod namespace;
 pub mod prompt;
 pub mod provider;
 pub mod selector;

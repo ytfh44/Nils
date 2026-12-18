@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
@@ -28,6 +29,27 @@ pub enum Scope {
     Coordination,
 }
 
+/// How a session's namespace is served (D10, wired at runtime by D18).
+///
+/// `Fuse` projects the [`MountTable`] through FUSE at the session's `ns/`
+/// mountpoint; `Vfs` is the degraded fallback where tools address the
+/// [`MountTable`] directly and the shell keeps the host workspace behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Fuse,
+    Vfs,
+}
+
+impl Mode {
+    /// The lowercase wire name used by clients and reports ("fuse"/"vfs").
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fuse => "fuse",
+            Self::Vfs => "vfs",
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Spec {
     pub backing: Backing,
@@ -900,6 +922,16 @@ mod tests {
         let location = Location::parse("mem://notes/a%20b", &["mem"]).unwrap();
         assert_eq!(location.scheme, "mem");
         assert_eq!(location.path, "notes/a b");
+    }
+
+    #[test]
+    fn mode_serializes_as_snake_case() {
+        assert_eq!(serde_json::to_string(&Mode::Fuse).unwrap(), "\"fuse\"");
+        assert_eq!(serde_json::to_string(&Mode::Vfs).unwrap(), "\"vfs\"");
+        let mode: Mode = serde_json::from_str("\"vfs\"").unwrap();
+        assert_eq!(mode, Mode::Vfs);
+        assert_eq!(Mode::Fuse.as_str(), "fuse");
+        assert_eq!(Mode::Vfs.as_str(), "vfs");
     }
 
     #[test]

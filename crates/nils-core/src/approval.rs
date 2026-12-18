@@ -278,6 +278,7 @@ mod tests {
             "test-provider",
             "test-model",
             mode,
+            crate::namespace::NamespaceState::vfs(None),
         );
         (workspace, session)
     }

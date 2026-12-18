@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -198,6 +199,27 @@ pub enum JobError {
 /// Alias.
 pub type JobRegistryError = JobError;
 
+/// A spawn request with an explicit working directory and environment
+/// (D25).
+///
+/// `cwd` overrides the daemon's working directory for the child. `env`
+/// **replaces** the inherited environment when non-empty: the child sees
+/// exactly these variables and nothing else - the foreground shell's
+/// filtered environment, which resolves the 0004 section 9 limitation
+/// that managed jobs inherited the daemon environment. An empty `env`
+/// inherits the daemon environment, which keeps
+/// [`JobRegistry::spawn_shell`]'s historical behavior.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnSpec {
+    /// The command string, run through `sh -c`.
+    pub command: String,
+    /// The child's working directory; `None` inherits the daemon's.
+    pub cwd: Option<PathBuf>,
+    /// The child's environment; see the type docs for the replacement
+    /// semantics.
+    pub env: Vec<(String, String)>,
+}
+
 pub struct JobRegistry {
     inner: Arc<Mutex<Inner>>,
 }
@@ -294,9 +316,30 @@ impl JobRegistry {
     }
 
     pub async fn spawn_shell(&self, command: String) -> Result<JobId, JobError> {
+        self.spawn_with(SpawnSpec {
+            command,
+            cwd: None,
+            env: Vec::new(),
+        })
+        .await
+    }
+
+    /// Spawns [`SpawnSpec::command`] through `sh -c` with an explicit cwd
+    /// and environment (D25).
+    ///
+    /// See [`SpawnSpec`] for the environment semantics: a non-empty `env`
+    /// replaces the inherited environment, an empty one inherits it.
+    pub async fn spawn_with(&self, spec: SpawnSpec) -> Result<JobId, JobError> {
         let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(&command);
-        self.spawn_command_inner(cmd, command).await
+        cmd.arg("-c").arg(&spec.command);
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        if !spec.env.is_empty() {
+            cmd.env_clear();
+            cmd.envs(spec.env.iter().cloned());
+        }
+        self.spawn_command_inner(cmd, spec.command).await
     }
 
     pub async fn spawn_command<I>(
@@ -601,6 +644,59 @@ mod tests {
         let status = reg.wait(id).await.unwrap();
         assert!(status.is_completed());
         assert!(reg.stdout(id).unwrap().contains("world"));
+    }
+
+    #[tokio::test]
+    async fn spawn_with_honors_cwd_and_replaces_env() {
+        let reg = JobRegistry::new();
+        let dir = std::env::temp_dir().join(format!("nils-jobs-test-{}-cwd", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create cwd dir");
+        let id = reg
+            .spawn_with(SpawnSpec {
+                command: "pwd -P; echo [$NILS_TEST_VAR]; echo [${HOME-NOHOME}]".to_string(),
+                cwd: Some(dir.clone()),
+                env: vec![
+                    (
+                        "PATH".to_string(),
+                        std::env::var("PATH").unwrap_or_default(),
+                    ),
+                    ("NILS_TEST_VAR".to_string(), "nils-value".to_string()),
+                ],
+            })
+            .await
+            .expect("spawn_with succeeds");
+        let status = reg.wait(id).await.expect("job finishes");
+        assert!(status.is_completed(), "{status:?}");
+        let out = reg.stdout(id).expect("stdout is captured");
+        let expected = dir.canonicalize().expect("canonicalize cwd");
+        assert!(
+            out.contains(expected.to_string_lossy().as_ref()),
+            "cwd: {out}"
+        );
+        assert!(out.contains("[nils-value]"), "env is injected: {out}");
+        // A non-empty env replaces the inherited environment: HOME is
+        // not part of the spec, so the child does not see it.
+        assert!(out.contains("[NOHOME]"), "env replaces: {out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_with_empty_env_inherits() {
+        let reg = JobRegistry::new();
+        let id = reg
+            .spawn_with(SpawnSpec {
+                command: "echo [${PATH:+PATH-INHERITED}]".to_string(),
+                cwd: None,
+                env: Vec::new(),
+            })
+            .await
+            .unwrap();
+        reg.wait(id).await.unwrap();
+        let out = reg.stdout(id).unwrap();
+        // An empty env inherits the daemon environment (spawn_shell
+        // compatibility).
+        assert!(out.contains("[PATH-INHERITED]"), "inheritance: {out}");
     }
 
     #[tokio::test]

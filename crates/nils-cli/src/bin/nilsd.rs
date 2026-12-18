@@ -2,11 +2,16 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use nils_acp::daemon::{self, DaemonInfo};
+use nils_core::config::state_dir;
+use nils_core::namespace::sweep_stale;
 use nils_core::{NilsAgent, NilsConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = NilsConfig::load(None)?;
+    // One daemon per user (D5): a nils mount present at a fresh start
+    // belongs to a dead previous daemon, so sweep it before serving (D18).
+    sweep_stale(&state_dir());
     let agent = Arc::new(NilsAgent::from_config(&config, None, None)?);
     let token = std::env::var("NILS_TOKEN").unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();

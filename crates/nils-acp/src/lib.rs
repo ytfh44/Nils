@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use nils_core::agent::NilsAgent;
 use nils_core::{ApprovalMatrix, ApprovalMode, NilsConfig};
-use nils_vfs::{Backing, MountInfo, MountTable, Policy, Scope};
+use nils_vfs::{Backing, Mode, MountInfo, MountTable, Policy, Scope};
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::machine::SessionLoader;
 use oi_kit_provider_types::conversation::message::MessageContent;
@@ -199,7 +199,9 @@ pub async fn serve_peer(
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 match agent.store().load(session_id).await {
-                    Ok(session) => reply(&tx, id, ns_list_payload(&session.mounts)),
+                    Ok(session) => {
+                        reply(&tx, id, ns_list_payload(&session.mounts, session.ns_mode));
+                    }
                     Err(error) => error_reply(&tx, id, -32000, error.to_string()),
                 }
             }
@@ -323,11 +325,13 @@ fn mount_json(mount: &MountInfo) -> Value {
     })
 }
 
-/// `nils/ns/list` result: every mount with its fully resolved spec.
-fn ns_list_payload(mounts: &MountTable) -> Value {
+/// `nils/ns/list` result: every mount with its fully resolved spec, plus
+/// the session's namespace mode (D18).
+fn ns_list_payload(mounts: &MountTable, mode: Mode) -> Value {
     json!({
         "mounts": mounts.list().iter().map(mount_json).collect::<Vec<_>>(),
         "generation": mounts.generation(),
+        "mode": mode.as_str(),
     })
 }
 
@@ -596,7 +600,7 @@ mod tests {
             .create(workspace, "mock", "mock-model", ApprovalMode::Auto, None)
             .unwrap();
 
-        let payload = ns_list_payload(&session.mounts);
+        let payload = ns_list_payload(&session.mounts, session.ns_mode);
         let mounts = payload.get("mounts").and_then(Value::as_array).unwrap();
         let proc_mounts: Vec<&Value> = mounts
             .iter()
@@ -646,6 +650,13 @@ mod tests {
         // list entry.
         assert!(session.mounts.is_mount_point("/proc"));
         assert_eq!(session.mounts.mount_points().len(), 5);
+        // The result carries the session's namespace mode; this store
+        // was used outside a tokio runtime, so the session is Vfs (D10).
+        assert_eq!(
+            payload.get("mode").and_then(Value::as_str),
+            Some("vfs"),
+            "{payload}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

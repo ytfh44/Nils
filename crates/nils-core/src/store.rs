@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::config::ApprovalMode;
 use crate::effect::NilsEffect;
+use crate::namespace::{NamespaceRegistry, UnmountOutcome, mount_active};
 use crate::session::NilsSession;
 
 const SESSION_VERSION: u8 = 1;
@@ -62,6 +63,10 @@ pub struct NilsStore {
     root: PathBuf,
     mcp_servers: Vec<(String, McpServerConfig)>,
     seq: Mutex<HashMap<String, u64>>,
+    /// Per-session FUSE namespace handles (D18). One registry per store:
+    /// it is not process-global, and `NilsSession` never carries a
+    /// handle.
+    namespaces: Arc<NamespaceRegistry>,
 }
 
 impl NilsStore {
@@ -74,6 +79,7 @@ impl NilsStore {
             root: root.into(),
             mcp_servers,
             seq: Mutex::new(HashMap::new()),
+            namespaces: Arc::new(NamespaceRegistry::new()),
         }
     }
 
@@ -86,8 +92,17 @@ impl NilsStore {
             anyhow::bail!("invalid session id");
         }
         let directory = self.session_dir(id);
+        // Best effort: release the live mount first. A busy mount (a shell
+        // still runs inside it) is left for the daemon-start sweep; the
+        // delete continues either way (D18).
+        if let UnmountOutcome::Busy(reason) = self.namespaces.unmount(id) {
+            tracing::warn!(
+                %reason,
+                "session {id} namespace mount is busy; leaving it for the daemon-start sweep"
+            );
+        }
         if directory.exists() {
-            std::fs::remove_dir_all(&directory).with_context(|| format!("delete session {id}"))?;
+            remove_session_dir(&directory)?;
         }
         Ok(())
     }
@@ -132,6 +147,13 @@ impl NilsStore {
         self.session_dir(id).join("events.jsonl")
     }
 
+    /// The session's namespace mountpoint: `state_dir/sessions/<id>/ns`, a
+    /// subdirectory of the session dir so the JSONL store is never
+    /// shadowed by the projection (0005 section 3.1).
+    fn ns_root(&self, id: &str) -> PathBuf {
+        self.session_dir(id).join("ns")
+    }
+
     pub fn create(
         &self,
         workspace: impl Into<PathBuf>,
@@ -162,7 +184,20 @@ impl NilsStore {
             workspace.clone(),
             self.mcp_servers.clone(),
         )?);
-        let mut session = NilsSession::new(id, workspace, mounts, meta.provider, meta.model, mode);
+        // Mount the per-session namespace (D18): idempotent per session id,
+        // degrading to Vfs instead of failing session creation.
+        let namespace = self
+            .namespaces
+            .ensure(&id, mounts.clone(), self.ns_root(&id));
+        let mut session = NilsSession::new(
+            id,
+            workspace,
+            mounts,
+            meta.provider,
+            meta.model,
+            mode,
+            namespace,
+        );
         session.title = title;
         Ok(session)
     }
@@ -254,6 +289,12 @@ impl SessionLoader<NilsSession> for NilsStore {
             meta.workspace.clone(),
             self.mcp_servers.clone(),
         )?);
+        // Loading re-uses the live mount when the registry still holds it
+        // (idempotent per session id); after a daemon restart the registry
+        // is empty and the mount is created anew.
+        let namespace = self
+            .namespaces
+            .ensure(&meta.id, mounts.clone(), self.ns_root(&meta.id));
         let mut session = NilsSession::new(
             meta.id,
             meta.workspace,
@@ -261,6 +302,7 @@ impl SessionLoader<NilsSession> for NilsStore {
             meta.provider,
             meta.model,
             ApprovalMode::Ask,
+            namespace,
         );
         session.title = title;
         session.conversation = Some(Conversation::new_unvalidated(messages));
@@ -314,6 +356,33 @@ fn write_meta(path: &Path, meta: &SessionMeta) -> Result<()> {
     let raw = serde_json::to_string_pretty(meta)?;
     std::fs::write(&tmp, raw).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("rename {}", path.display()))?;
+    Ok(())
+}
+
+/// Removes a session directory without ever descending into an active
+/// FUSE mount: a recursive delete through a live projection would delete
+/// workspace files through `/work`. A mount that is still active (the
+/// registry could not release it) leaves its session directory in place
+/// for the daemon-start sweep (D18).
+fn remove_session_dir(directory: &Path) -> Result<()> {
+    let ns_root = directory.join("ns");
+    if mount_active(&ns_root) {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_name() == "ns" {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        return Ok(());
+    }
+    std::fs::remove_dir_all(directory)
+        .with_context(|| format!("delete session dir {}", directory.display()))?;
     Ok(())
 }
 
