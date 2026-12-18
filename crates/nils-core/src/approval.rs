@@ -31,7 +31,9 @@ enum ToolTier {
 fn classify(name: &str) -> Option<ToolTier> {
     match name {
         "read" | "ls" | "grep" | "glob" | "help" | "ns" => Some(ToolTier::Read),
-        "write" => Some(ToolTier::Write),
+        // edit mutates an existing file, so it shares the write tier with
+        // write: the same matrix slot and the same read-only mount check.
+        "write" | "edit" => Some(ToolTier::Write),
         "shell" => Some(ToolTier::Exec),
         _ => None,
     }
@@ -290,10 +292,11 @@ mod tests {
         (workspace, session)
     }
 
-    fn representative_tools() -> [(ToolTier, &'static str, Option<&'static str>); 3] {
+    fn representative_tools() -> [(ToolTier, &'static str, Option<&'static str>); 4] {
         [
             (ToolTier::Read, "read", None),
             (ToolTier::Write, "write", Some("/work/note.txt")),
+            (ToolTier::Write, "edit", Some("/work/note.txt")),
             (ToolTier::Exec, "shell", None),
         ]
     }
@@ -394,13 +397,70 @@ mod tests {
             );
         }
 
-        for (name, path) in [("write", Some("/work/note.txt")), ("shell", None)] {
+        for (name, path) in [
+            ("write", Some("/work/note.txt")),
+            ("edit", Some("/work/note.txt")),
+            ("shell", None),
+        ] {
             let request = tool_request(name, path);
             let decision = decide(&approval, &session, &request).await;
             assert_eq!(
                 kind(decision),
                 Expected::Ask,
                 "{name} is not read-tier and should still prompt"
+            );
+        }
+    }
+
+    /// edit resolves entirely from the write tier: it prompts under ask
+    /// mode, is denied when the write slot denies, and is allowed only when
+    /// that slot allows, regardless of the read and exec slots. It is a
+    /// mutating tool and must never appear in the read-tier auto list.
+    #[tokio::test]
+    async fn edit_tool_is_write_tier() {
+        let (_workspace, session) = test_session(ApprovalMode::Ask);
+        assert!(
+            !AUTO_TOOLS.contains(&"edit"),
+            "edit mutates files and must not be auto-allowed as a read-tier tool"
+        );
+
+        let cases = [
+            // Default matrix: the write slot asks, so edit prompts.
+            (ApprovalMatrix::default(), ApprovalMode::Ask, Expected::Ask),
+            // An explicit write deny is honoured.
+            (
+                tier_matrix(ApprovalTier::Allow, ApprovalTier::Deny, ApprovalTier::Allow),
+                ApprovalMode::Ask,
+                Expected::Deny,
+            ),
+            // With read and exec denied, edit still follows the write slot.
+            (
+                tier_matrix(ApprovalTier::Deny, ApprovalTier::Allow, ApprovalTier::Deny),
+                ApprovalMode::Ask,
+                Expected::Allow,
+            ),
+            // The write deny also wins over auto mode.
+            (
+                tier_matrix(ApprovalTier::Allow, ApprovalTier::Deny, ApprovalTier::Allow),
+                ApprovalMode::Auto,
+                Expected::Deny,
+            ),
+            // Auto mode permits an allowed write slot.
+            (
+                tier_matrix(ApprovalTier::Deny, ApprovalTier::Allow, ApprovalTier::Deny),
+                ApprovalMode::Auto,
+                Expected::Allow,
+            ),
+        ];
+
+        for (matrix, mode, expected) in cases {
+            let approval = NilsToolApproval::new_with_matrix(mode, matrix.clone());
+            let request = tool_request("edit", Some("/work/note.txt"));
+            let decision = decide(&approval, &session, &request).await;
+            assert_eq!(
+                kind(decision),
+                expected,
+                "edit under {mode:?} with matrix {matrix:?}"
             );
         }
     }
@@ -417,22 +477,23 @@ mod tests {
     }
 
     /// A write-tier call targeting a read-only mount is denied before the mode
-    /// is consulted, even in `auto` mode.
+    /// is consulted, even in `auto` mode, for both file-mutating tools.
     #[tokio::test]
     async fn write_to_read_only_mount_is_denied() {
         let (_workspace, session) = test_session(ApprovalMode::Auto);
         let approval = NilsToolApproval::new_with_default(ApprovalMode::Auto);
-        let request = tool_request("write", Some("/help/README.md"));
-        let decision = decide(&approval, &session, &request).await;
-
-        match decision {
-            ApprovalDecision::Deny { reason } => {
-                assert!(
-                    reason.contains("read-only mount"),
-                    "unexpected deny reason: {reason}"
-                );
+        for name in ["write", "edit"] {
+            let request = tool_request(name, Some("/help/README.md"));
+            let decision = decide(&approval, &session, &request).await;
+            match decision {
+                ApprovalDecision::Deny { reason } => {
+                    assert!(
+                        reason.contains("read-only mount"),
+                        "unexpected deny reason for {name}: {reason}"
+                    );
+                }
+                other => panic!("{name} to a read-only mount should be denied, got {other:?}"),
             }
-            other => panic!("write to a read-only mount should be denied, got {other:?}"),
         }
     }
 }
