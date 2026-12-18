@@ -1250,6 +1250,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mount_table_web_writes_reach_target_parsing_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        // /res is read-write so these paths reach WebProvider::write_target.
+        // Private and userinfo-smuggled hosts are rejected by target parsing
+        // before any HTTP request is sent.
+        for path in [
+            "/res/web/https/127.0.0.1/x",
+            "/res/web/https/user@127.0.0.1/x",
+            "/res/web/http/169.254.169.254/latest",
+        ] {
+            let error = table.write(path, b"x").await.unwrap_err();
+            assert!(
+                matches!(error, VfsError::Escape { .. }),
+                "write {path}: {error:?}"
+            );
+        }
+        // Paths that do not name a file URL are refused at the same layer
+        // instead of being sent as a request to the bare directory.
+        for path in [
+            "/res/web",
+            "/res/web/https",
+            "/res/web/https/example.com",
+            "/res/web/ftp/example.com/x",
+        ] {
+            let error = table.write(path, b"x").await.unwrap_err();
+            assert!(
+                matches!(error, VfsError::NotDirectory { .. }),
+                "write {path}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mount_table_write_back_refuses_mcp_and_help_with_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let mcp = table
+            .write("/res/mcp/demo/resource", b"x")
+            .await
+            .unwrap_err();
+        assert!(matches!(mcp, VfsError::ReadOnly { .. }), "{mcp:?}");
+        let message = mcp.to_string();
+        assert!(
+            message.contains("MCP resources have no write API"),
+            "{message}"
+        );
+        assert!(message.contains("/work"), "{message}");
+        let help = table.write("/help/README.md", b"x").await.unwrap_err();
+        assert!(matches!(help, VfsError::ReadOnly { .. }), "{help:?}");
+        assert!(
+            help.to_string()
+                .contains("read-only mount: /help/README.md"),
+            "{help}"
+        );
+    }
+
+    #[tokio::test]
     async fn ro_rw_read_write_mounts_allow_writes() {
         let dir = tempfile::tempdir().unwrap();
         let table = MountTable::new(dir.path()).unwrap();

@@ -906,4 +906,285 @@ mod tests {
             "foreground commands must not create jobs"
         );
     }
+
+    fn write_file(workspace: &TempWorkspace, name: &str, content: &str) {
+        std::fs::write(workspace.path.join(name), content).expect("seed workspace file");
+    }
+
+    #[tokio::test]
+    async fn edit_replaces_a_single_unique_occurrence_on_work() {
+        let workspace = TempWorkspace::new();
+        write_file(&workspace, "notes.txt", "alpha beta gamma\n");
+        let session = test_session(&workspace.path);
+        let text = edit(
+            &session,
+            &object(&[
+                ("path", json!("/work/notes.txt")),
+                ("old_string", json!("beta")),
+                ("new_string", json!("BETA")),
+            ]),
+        )
+        .await
+        .expect("unique replacement succeeds");
+        assert_eq!(text, "edited /work/notes.txt: replaced 1 occurrence(s)");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path.join("notes.txt")).expect("read edited file"),
+            "alpha BETA gamma\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_ambiguous_old_string_requires_replace_all() {
+        let workspace = TempWorkspace::new();
+        write_file(&workspace, "twice.txt", "one two one\n");
+        let session = test_session(&workspace.path);
+        let error = edit(
+            &session,
+            &object(&[
+                ("path", json!("/work/twice.txt")),
+                ("old_string", json!("one")),
+                ("new_string", json!("1")),
+            ]),
+        )
+        .await
+        .expect_err("ambiguous replacement is refused");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("2 places"), "{error:?}");
+        assert!(error.message.contains("replace_all"), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path.join("twice.txt")).expect("read unchanged file"),
+            "one two one\n",
+            "a refused edit must not write"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_replace_all_replaces_every_occurrence() {
+        let workspace = TempWorkspace::new();
+        write_file(&workspace, "many.txt", "one two one three one\n");
+        let session = test_session(&workspace.path);
+        let text = edit(
+            &session,
+            &object(&[
+                ("path", json!("/work/many.txt")),
+                ("old_string", json!("one")),
+                ("new_string", json!("1")),
+                ("replace_all", json!(true)),
+            ]),
+        )
+        .await
+        .expect("replace_all succeeds");
+        assert_eq!(text, "edited /work/many.txt: replaced 3 occurrence(s)");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path.join("many.txt")).expect("read edited file"),
+            "1 two 1 three 1\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_missing_old_string_is_an_error() {
+        let workspace = TempWorkspace::new();
+        write_file(&workspace, "missing.txt", "alpha beta gamma\n");
+        let session = test_session(&workspace.path);
+        let error = edit(
+            &session,
+            &object(&[
+                ("path", json!("/work/missing.txt")),
+                ("old_string", json!("delta")),
+                ("new_string", json!("DELTA")),
+            ]),
+        )
+        .await
+        .expect_err("missing old_string is refused");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            error
+                .message
+                .contains("old_string not found in /work/missing.txt"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_is_visible_to_a_subsequent_read() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        write(
+            &session,
+            &object(&[
+                ("path", json!("/work/visible.txt")),
+                ("content", json!("hello world\n")),
+            ]),
+        )
+        .await
+        .expect("write the seed file");
+        edit(
+            &session,
+            &object(&[
+                ("path", json!("/work/visible.txt")),
+                ("old_string", json!("hello")),
+                ("new_string", json!("goodbye")),
+            ]),
+        )
+        .await
+        .expect("edit succeeds");
+        let text = read(&session, &object(&[("path", json!("/work/visible.txt"))]))
+            .await
+            .expect("read the edited file");
+        assert_eq!(text, "goodbye world");
+    }
+
+    #[tokio::test]
+    async fn edit_round_trips_on_the_memory_mount() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        write(
+            &session,
+            &object(&[
+                ("path", json!("/mem/note")),
+                ("content", json!("remember me")),
+            ]),
+        )
+        .await
+        .expect("write memory note");
+        edit(
+            &session,
+            &object(&[
+                ("path", json!("/mem/note")),
+                ("old_string", json!("remember me")),
+                ("new_string", json!("remember this")),
+            ]),
+        )
+        .await
+        .expect("edit memory note");
+        let text = read(&session, &object(&[("path", json!("/mem/note"))]))
+            .await
+            .expect("read memory note");
+        assert_eq!(text, "remember this");
+    }
+
+    #[tokio::test]
+    async fn read_only_mounts_refuse_writes_and_edits() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        let error = edit(
+            &session,
+            &object(&[
+                ("path", json!("/help/README.md")),
+                ("old_string", json!("Nils")),
+                ("new_string", json!("Nil")),
+            ]),
+        )
+        .await
+        .expect_err("editing /help is refused");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            error.message.contains("read-only mount: /help/README.md"),
+            "{error:?}"
+        );
+        let error = write(
+            &session,
+            &object(&[("path", json!("/help/tools.md")), ("content", json!("x"))]),
+        )
+        .await
+        .expect_err("writing /help is refused");
+        assert!(
+            error.message.contains("read-only mount: /help/tools.md"),
+            "{error:?}"
+        );
+        let error = write(
+            &session,
+            &object(&[
+                ("path", json!("/res/mcp/demo/resource")),
+                ("content", json!("x")),
+            ]),
+        )
+        .await
+        .expect_err("writing /res/mcp is refused");
+        assert!(
+            error.message.contains("MCP resources have no write API"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("/work"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn proc_lifecycle_completes_and_exposes_stdout() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        let started = shell(
+            &session,
+            &object(&[
+                ("command", json!("echo proc-lifecycle-ok")),
+                ("background", json!(true)),
+            ]),
+        )
+        .await
+        .expect("background shell starts");
+        let ids = session.jobs.list();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let id = ids[0].to_string();
+        assert!(started.contains(&id), "{started}");
+        let listed = ls(&session, &object(&[("path", json!("/proc"))]))
+            .await
+            .expect("list /proc");
+        assert!(listed.lines().any(|line| line == id), "{listed}");
+        let status_path = format!("/proc/{id}/status");
+        let initial = read(&session, &object(&[("path", json!(status_path))]))
+            .await
+            .expect("read /proc status");
+        assert!(initial.contains(&format!("id: {id}")), "{initial}");
+        let status = session.jobs.wait(ids[0]).await.expect("job finishes");
+        assert!(status.is_completed(), "{status:?}");
+        let final_status = read(
+            &session,
+            &object(&[("path", json!(format!("/proc/{id}/status")))]),
+        )
+        .await
+        .expect("read completed status");
+        assert!(final_status.contains("status: completed"), "{final_status}");
+        let stdout = read(
+            &session,
+            &object(&[("path", json!(format!("/proc/{id}/stdout")))]),
+        )
+        .await
+        .expect("read /proc stdout");
+        assert!(stdout.contains("proc-lifecycle-ok"), "{stdout}");
+    }
+
+    #[tokio::test]
+    async fn proc_lifecycle_kill_write_cancels_a_running_job() {
+        let workspace = TempWorkspace::new();
+        let session = test_session(&workspace.path);
+        shell(
+            &session,
+            &object(&[("command", json!("sleep 5")), ("background", json!(true))]),
+        )
+        .await
+        .expect("background shell starts");
+        let ids = session.jobs.list();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let id = ids[0].to_string();
+        let running = read(
+            &session,
+            &object(&[("path", json!(format!("/proc/{id}/status")))]),
+        )
+        .await
+        .expect("read running status");
+        assert!(running.contains("status: running"), "{running}");
+        let written = session
+            .mounts
+            .write(&format!("/proc/{id}/kill"), b"cancel")
+            .await
+            .expect("write to /proc kill succeeds");
+        assert_eq!(written.bytes, b"cancel".len());
+        let cancelled = read(
+            &session,
+            &object(&[("path", json!(format!("/proc/{id}/status")))]),
+        )
+        .await
+        .expect("read cancelled status");
+        assert!(cancelled.contains("status: cancelled"), "{cancelled}");
+        assert!(session.jobs.status(ids[0]).unwrap().is_cancelled());
+    }
 }
