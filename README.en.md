@@ -75,6 +75,7 @@ FUSE tests skip automatically when `/dev/fuse` is unavailable; the tools do not 
 - [Why Nils does not fork goose](docs/design/0001-why-not-fork-goose.md)
 - [Environment as a namespace](docs/design/0002-environment-as-namespace.md)
 - [v0 bootstrap decisions](docs/design/0003-nils-bootstrap-decisions.md)
+- [Why specs, tiers, and device mounts](docs/design/0004-spec-tiers-and-device-mounts.md)
 - [v0 acceptance record](docs/acceptance-v0.md)
 
 ## License

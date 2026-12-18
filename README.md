@@ -75,6 +75,7 @@ FUSE 测试在 `/dev/fuse` 不可用时自动跳过；工具不依赖 FUSE，未
 - [为什么 Nils 不 fork goose](docs/design/0001-why-not-fork-goose.md)
 - [环境即命名空间](docs/design/0002-environment-as-namespace.md)
 - [v0 bootstrap 决策](docs/design/0003-nils-bootstrap-decisions.md)
+- [为什么是 spec、分级、设备挂载](docs/design/0004-spec-tiers-and-device-mounts.md)
 - [v0 验收记录](docs/acceptance-v0.md)
 
 ## License
