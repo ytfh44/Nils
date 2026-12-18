@@ -11,7 +11,7 @@ use fuser::{
 };
 use tokio::runtime::Handle;
 
-use crate::{EntryKind, MountTable, Stat, VfsError};
+use crate::{EntryKind, MountTable, Spec, Stat, VfsError};
 
 const TTL: Duration = Duration::from_secs(0);
 const ROOT_INO: u64 = 1;
@@ -131,7 +131,8 @@ impl NilsFs {
 
     fn attr(&self, req: &Request, ino: u64, stat: &Stat, path: &str) -> FileAttr {
         let directory = stat.kind == EntryKind::Directory;
-        let read_only = path.starts_with("/help") || path.starts_with("/res");
+        let spec: Spec = self.table.spec(path);
+        let read_only = spec.is_read_only();
         let perm = if directory {
             0o755
         } else if read_only {
@@ -339,6 +340,11 @@ impl Filesystem for NilsFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        let spec: Spec = self.table.spec(&path);
+        if spec.is_read_only() {
+            reply.error(Errno::EROFS);
+            return;
+        }
         let mut bytes = self
             .runtime
             .block_on(self.table.read(&path))
@@ -421,7 +427,8 @@ impl Filesystem for NilsFs {
             return;
         };
         let child = Self::join(&parent_path, &name.to_string_lossy());
-        if child.starts_with("/help") || child.starts_with("/res") {
+        let spec: Spec = self.table.spec(&child);
+        if spec.is_read_only() {
             reply.error(Errno::EROFS);
             return;
         }

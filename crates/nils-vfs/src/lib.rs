@@ -49,6 +49,27 @@ impl From<Policy> for Spec {
     }
 }
 
+impl Default for Spec {
+    fn default() -> Self {
+        Self {
+            backing: Backing::File,
+            immutable: false,
+            scope: Scope::Workspace,
+            policy: Policy::ReadWrite,
+        }
+    }
+}
+
+impl Spec {
+    pub fn is_read_only(&self) -> bool {
+        self.immutable || self.policy == Policy::ReadOnly
+    }
+
+    pub fn is_read_write(&self) -> bool {
+        self.policy == Policy::ReadWrite && !self.immutable
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     File,
@@ -655,7 +676,32 @@ impl MountTable {
             .any(|mount| mount.point == path)
     }
 
-    pub fn add(&self, point: impl Into<String>, provider: Arc<dyn Provider>, spec: impl Into<Spec>) {
+    pub fn spec(&self, raw: &str) -> Spec {
+        let mounts = self.mounts.read().unwrap();
+        let mut best: Option<&Mount> = None;
+        for mount in mounts.iter() {
+            let is_prefix = raw == mount.point || raw.starts_with(&format!("{}/", mount.point));
+            if is_prefix && best.is_none_or(|current| current.point.len() < mount.point.len()) {
+                best = Some(mount);
+            }
+        }
+        best.map(|mount| mount.spec).unwrap_or_default()
+    }
+
+    pub fn spec_for(&self, raw: &str) -> Spec {
+        self.spec(raw)
+    }
+
+    pub fn spec_for_path(&self, raw: &str) -> Spec {
+        self.spec(raw)
+    }
+
+    pub fn add(
+        &self,
+        point: impl Into<String>,
+        provider: Arc<dyn Provider>,
+        spec: impl Into<Spec>,
+    ) {
         let spec = spec.into();
         self.mounts.write().unwrap().push(Mount {
             point: point.into(),
@@ -715,7 +761,7 @@ impl MountTable {
 
     pub async fn write(&self, raw: &str, bytes: &[u8]) -> Result<WriteResult, VfsError> {
         let (provider, path, spec) = self.resolve(raw)?;
-        if spec.policy == Policy::ReadOnly {
+        if spec.is_read_only() {
             return Err(VfsError::ReadOnly {
                 path: raw.to_string(),
             });
@@ -735,7 +781,7 @@ impl MountTable {
 
     pub async fn mkdir(&self, raw: &str) -> Result<(), VfsError> {
         let (provider, path, spec) = self.resolve(raw)?;
-        if spec.policy == Policy::ReadOnly {
+        if spec.is_read_only() {
             return Err(VfsError::ReadOnly {
                 path: raw.to_string(),
             });
@@ -745,7 +791,7 @@ impl MountTable {
 
     pub async fn remove(&self, raw: &str) -> Result<(), VfsError> {
         let (provider, path, spec) = self.resolve(raw)?;
-        if spec.policy == Policy::ReadOnly {
+        if spec.is_read_only() {
             return Err(VfsError::ReadOnly {
                 path: raw.to_string(),
             });
@@ -756,7 +802,7 @@ impl MountTable {
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), VfsError> {
         let (provider, from_path, from_spec) = self.resolve(from)?;
         let (to_provider, to_path, to_spec) = self.resolve(to)?;
-        if from_spec.policy == Policy::ReadOnly || to_spec.policy == Policy::ReadOnly {
+        if from_spec.is_read_only() || to_spec.is_read_only() {
             return Err(VfsError::ReadOnly {
                 path: from.to_string(),
             });
@@ -846,4 +892,5 @@ mod tests {
             Err(VfsError::Escape { .. })
         ));
     }
+
 }
