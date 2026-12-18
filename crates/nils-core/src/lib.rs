@@ -8,12 +8,14 @@ pub mod estimator;
 pub mod machine;
 pub mod prompt;
 pub mod provider;
+pub mod selector;
 pub mod session;
 pub mod store;
 pub mod tools;
 
 pub use agent::{NilsAgent, TurnResult};
 pub use config::{ApprovalMode, NilsConfig};
+pub use selector::{Selector, SelectorError, parse_selector};
 pub use session::NilsSession;
 pub use store::{NilsStore, SessionInfo};
 
