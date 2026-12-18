@@ -993,6 +993,67 @@ mod tests {
     }
 
     #[test]
+    fn mount_table_enumerate_skips_non_enumerating_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("visible.txt"), b"workspace file").unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let docs = table
+            .enumerate()
+            .expect("the help mount enumerates its docs");
+        assert!(
+            docs.iter().all(|(path, _)| path.starts_with("/help/")),
+            "only the help mount enumerates: {docs:?}"
+        );
+        for prefix in ["/work/", "/mem/", "/res/"] {
+            assert!(
+                docs.iter().all(|(path, _)| !path.starts_with(prefix)),
+                "{prefix} does not enumerate its leaves: {docs:?}"
+            );
+        }
+        // A file that exists under /work proves the mount itself is skipped,
+        // not that the workspace is empty.
+        assert!(!docs.iter().any(|(path, _)| path == "/work/visible.txt"));
+    }
+
+    #[test]
+    fn mount_table_enumerate_empty_table_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        assert!(table.remove_mount("/help"));
+        assert!(
+            table.enumerate().is_none(),
+            "a table with only non-enumerating mounts has nothing to enumerate"
+        );
+        for point in table.mount_points() {
+            assert!(table.remove_mount(&point), "{point} is mounted");
+        }
+        assert!(table.mount_points().is_empty());
+        assert!(
+            table.enumerate().is_none(),
+            "an empty table enumerates nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn mount_table_enumerate_matches_read_only_mount_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let docs = table
+            .enumerate()
+            .expect("the help mount enumerates its docs");
+        assert_eq!(docs.len(), 2);
+        for (path, content) in docs {
+            assert!(path.starts_with("/help/"), "unexpected leaf: {path}");
+            let spec = table.spec(&path);
+            assert_eq!(spec.policy, Policy::ReadOnly);
+            assert_eq!(spec.backing, Backing::Virtual);
+            let read = table.read(&path).await.unwrap();
+            assert_eq!(read.bytes, content.as_bytes(), "{path} content");
+            assert_eq!(read.mime, "text/markdown");
+        }
+    }
+
+    #[test]
     fn spec_resolution_resolve_by_mount_point() {
         let dir = tempfile::tempdir().unwrap();
         let table = MountTable::new(dir.path()).unwrap();
