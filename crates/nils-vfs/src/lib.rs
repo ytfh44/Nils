@@ -521,6 +521,15 @@ impl Provider for HelpProvider {
             policy: Policy::ReadOnly,
         }
     }
+    fn enumerate(&self) -> Option<Vec<(String, String)>> {
+        let mut docs: Vec<(String, String)> = self
+            .docs
+            .iter()
+            .map(|(path, content)| (path.clone(), content.clone()))
+            .collect();
+        docs.sort_by(|left, right| left.0.cmp(&right.0));
+        Some(docs)
+    }
 
     async fn list(&self, _path: &str) -> Result<Vec<Entry>, VfsError> {
         let mut names: Vec<String> = self.docs.keys().cloned().collect();
@@ -670,6 +679,34 @@ impl MountTable {
             .iter()
             .map(|mount| mount.point.clone())
             .collect()
+    }
+
+    /// Enumerates self-described leaves from every mounted provider.
+    ///
+    /// Paths are fully qualified against their mount point (for example
+    /// `/help/README.md`). Mounts whose provider does not enumerate are
+    /// skipped; returns `None` when no mounted provider enumerates.
+    pub fn enumerate(&self) -> Option<Vec<(String, String)>> {
+        let mounts = self.mounts.read().unwrap();
+        let mut entries = Vec::new();
+        let mut found = false;
+        for mount in mounts.iter() {
+            let Some(docs) = mount.provider.enumerate() else {
+                continue;
+            };
+            found = true;
+            entries.extend(docs.into_iter().map(|(path, content)| {
+                (
+                    format!(
+                        "{}/{}",
+                        mount.point.trim_end_matches('/'),
+                        path.trim_start_matches('/')
+                    ),
+                    content,
+                )
+            }));
+        }
+        if found { Some(entries) } else { None }
     }
 
     pub fn is_mount_point(&self, path: &str) -> bool {
@@ -933,6 +970,26 @@ mod tests {
         let help = HelpProvider::new();
         assert_eq!(help.spec().backing, Backing::Virtual);
         assert_eq!(help.spec().policy, Policy::ReadOnly);
+    }
+
+    #[test]
+    fn help_enumerate_lists_docs() {
+        let help = HelpProvider::new();
+        let docs = help.enumerate().expect("help enumerates its docs");
+        let paths: Vec<&str> = docs.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["README.md", "tools.md"]);
+        assert!(docs.iter().all(|(_, content)| !content.is_empty()));
+    }
+
+    #[test]
+    fn mount_table_enumerate_qualifies_help_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let docs = table
+            .enumerate()
+            .expect("the help mount enumerates its docs");
+        let paths: Vec<&str> = docs.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["/help/README.md", "/help/tools.md"]);
     }
 
     #[test]
