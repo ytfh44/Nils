@@ -533,6 +533,42 @@ impl Clone for JobRegistry {
     }
 }
 
+fn parse_job_id(raw: &str) -> Option<JobId> {
+    raw.strip_prefix("job-")?.parse().ok().map(JobId)
+}
+
+impl nils_vfs::proc::Jobs for JobRegistry {
+    fn list(&self) -> Vec<String> {
+        JobRegistry::list(self)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect()
+    }
+
+    fn status(&self, id: &str) -> Option<String> {
+        JobRegistry::status(self, parse_job_id(id)?).map(|status| status.as_str().to_string())
+    }
+
+    fn command(&self, id: &str) -> Option<String> {
+        JobRegistry::job(self, parse_job_id(id)?).map(|job| job.command.clone())
+    }
+
+    fn stdout(&self, id: &str) -> Option<String> {
+        JobRegistry::stdout(self, parse_job_id(id)?)
+    }
+
+    fn stderr(&self, id: &str) -> Option<String> {
+        JobRegistry::stderr(self, parse_job_id(id)?)
+    }
+
+    fn cancel(&self, id: &str) -> bool {
+        let Some(id) = parse_job_id(id) else {
+            return false;
+        };
+        JobRegistry::cancel(self, id).is_ok()
+    }
+}
+
 // Free functions? None.
 
 #[cfg(test)]
@@ -592,5 +628,43 @@ mod tests {
         let status = reg.wait(id).await.unwrap();
         assert!(status.is_failed());
         assert_eq!(status.exit_code(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn proc_jobs_maps_registry_state() {
+        let reg = JobRegistry::new();
+        let id = reg.spawn("echo hello").await.unwrap();
+        reg.wait(id).await.unwrap();
+        let raw = id.to_string();
+        assert_eq!(raw, "job-1");
+        assert_eq!(
+            <JobRegistry as nils_vfs::proc::Jobs>::list(&reg),
+            std::slice::from_ref(&raw)
+        );
+        assert_eq!(
+            <JobRegistry as nils_vfs::proc::Jobs>::status(&reg, &raw).as_deref(),
+            Some("completed")
+        );
+        assert_eq!(
+            <JobRegistry as nils_vfs::proc::Jobs>::command(&reg, &raw).as_deref(),
+            Some("echo hello")
+        );
+        assert!(
+            <JobRegistry as nils_vfs::proc::Jobs>::stdout(&reg, &raw)
+                .unwrap()
+                .contains("hello")
+        );
+        assert_eq!(
+            <JobRegistry as nils_vfs::proc::Jobs>::stdout(&reg, "job-404"),
+            None
+        );
+        assert!(!<JobRegistry as nils_vfs::proc::Jobs>::cancel(
+            &reg, "job-404"
+        ));
+        assert!(<JobRegistry as nils_vfs::proc::Jobs>::cancel(&reg, &raw));
+        assert_eq!(
+            <JobRegistry as nils_vfs::proc::Jobs>::status(&reg, &raw).as_deref(),
+            Some("cancelled")
+        );
     }
 }

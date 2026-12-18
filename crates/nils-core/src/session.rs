@@ -30,11 +30,13 @@ impl NilsSession {
         model: impl Into<String>,
         mode: ApprovalMode,
     ) -> Self {
+        let jobs = Arc::new(JobRegistry::new());
+        mounts.attach_jobs(jobs.clone());
         Self {
             id: id.into(),
             workspace,
             mounts,
-            jobs: Arc::new(JobRegistry::new()),
+            jobs,
             provider: provider.into(),
             model: model.into(),
             mode,

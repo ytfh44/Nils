@@ -763,6 +763,19 @@ impl MountTable {
         removed
     }
 
+    /// Mounts a job registry at `/proc` using the device specification.
+    ///
+    /// Attaching again is a no-op so a re-used mount table keeps the jobs
+    /// injected by its first session.
+    pub fn attach_jobs(&self, jobs: Arc<dyn proc::Jobs>) {
+        if self.is_mount_point("/proc") {
+            return;
+        }
+        let provider: Arc<dyn Provider> = Arc::new(proc::ProcProvider::new(jobs));
+        let spec = provider.spec();
+        self.add("/proc", provider, spec);
+    }
+
     fn resolve(&self, raw: &str) -> Result<(Arc<dyn Provider>, String, Spec), VfsError> {
         let mounts = self.mounts.read().unwrap();
         if let Some((scheme, rest)) = raw.split_once("://") {
@@ -862,8 +875,10 @@ pub fn is_url(raw: &str) -> bool {
 }
 
 pub mod mcp;
+pub mod proc;
 pub mod res;
 pub use mcp::McpServerConfig;
+pub use proc::{Jobs, ProcProvider};
 pub mod web;
 
 #[cfg(target_os = "linux")]
@@ -1371,5 +1386,66 @@ mod tests {
         let mut points = table.mount_points();
         points.sort();
         assert_eq!(points, ["/help", "/mem", "/res", "/work"]);
+    }
+
+    struct EmptyJobs;
+
+    impl proc::Jobs for EmptyJobs {
+        fn list(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn status(&self, _id: &str) -> Option<String> {
+            None
+        }
+        fn command(&self, _id: &str) -> Option<String> {
+            None
+        }
+        fn stdout(&self, _id: &str) -> Option<String> {
+            None
+        }
+        fn stderr(&self, _id: &str) -> Option<String> {
+            None
+        }
+        fn cancel(&self, _id: &str) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_jobs_mounts_proc_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        assert!(!table.is_mount_point("/proc"));
+        let before = table.generation();
+        let jobs: Arc<dyn proc::Jobs> = Arc::new(EmptyJobs);
+        table.attach_jobs(jobs.clone());
+        assert!(table.is_mount_point("/proc"));
+        assert_eq!(table.generation(), before + 1);
+        let info = table
+            .list()
+            .into_iter()
+            .find(|info| info.point == "/proc")
+            .unwrap();
+        assert_eq!(info.scheme, "proc");
+        assert_eq!(info.spec.backing, Backing::Device);
+        assert_eq!(info.spec.policy, Policy::ReadWrite);
+        assert_eq!(info.spec.scope, Scope::Workspace);
+        assert!(!info.spec.immutable);
+        assert!(table.list_path("/proc").await.unwrap().is_empty());
+        let generation = table.generation();
+        table.attach_jobs(jobs);
+        assert_eq!(
+            table.generation(),
+            generation,
+            "duplicate attach is a no-op"
+        );
+        assert_eq!(
+            table
+                .mount_points()
+                .into_iter()
+                .filter(|point| point == "/proc")
+                .count(),
+            1
+        );
     }
 }
