@@ -92,10 +92,10 @@ pub fn parse_selector(s: &str) -> Result<Selector, SelectorError> {
         if start.is_none() && end.is_none() {
             return Err(SelectorError::Invalid(input.to_string()));
         }
-        if let (Some(s), Some(e)) = (start, end) {
-            if s > e {
-                return Err(SelectorError::Invalid(input.to_string()));
-            }
+        if let (Some(s), Some(e)) = (start, end)
+            && s > e
+        {
+            return Err(SelectorError::Invalid(input.to_string()));
         }
         return Ok(Selector::Lines { start, end });
     }

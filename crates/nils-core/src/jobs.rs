@@ -88,7 +88,10 @@ impl JobStatus {
         matches!(self, Self::TimedOut)
     }
     pub fn is_finished(&self) -> bool {
-        matches!(self, Self::Completed { .. } | Self::Failed { .. } | Self::Cancelled | Self::TimedOut)
+        matches!(
+            self,
+            Self::Completed { .. } | Self::Failed { .. } | Self::Cancelled | Self::TimedOut
+        )
     }
     pub fn exit_code(&self) -> Option<i32> {
         match self {
@@ -152,16 +155,16 @@ impl RingBuffer {
         self.lines.iter().cloned().collect()
     }
 
-    pub fn to_string(&self) -> String {
+    pub fn text(&self) -> String {
         self.lines.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
     pub fn as_str(&self) -> String {
-        self.to_string()
+        self.text()
     }
 
     pub fn snapshot(&self) -> String {
-        self.to_string()
+        self.text()
     }
 
     pub fn clear(&mut self) {
@@ -177,7 +180,7 @@ impl Default for RingBuffer {
 
 impl std::fmt::Display for RingBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        write!(f, "{}", self.text())
     }
 }
 
@@ -224,10 +227,10 @@ impl Job {
         *self.status.lock().unwrap()
     }
     pub fn stdout(&self) -> String {
-        self.stdout.lock().unwrap().to_string()
+        self.stdout.lock().unwrap().text()
     }
     pub fn stderr(&self) -> String {
-        self.stderr.lock().unwrap().to_string()
+        self.stderr.lock().unwrap().text()
     }
     pub fn output(&self) -> String {
         let mut s = self.stdout();
@@ -296,7 +299,11 @@ impl JobRegistry {
         self.spawn_command_inner(cmd, command).await
     }
 
-    pub async fn spawn_command<I>(&self, program: impl AsRef<str>, args: I) -> Result<JobId, JobError>
+    pub async fn spawn_command<I>(
+        &self,
+        program: impl AsRef<str>,
+        args: I,
+    ) -> Result<JobId, JobError>
     where
         I: IntoIterator,
         I::Item: AsRef<str>,
@@ -382,7 +389,9 @@ impl JobRegistry {
             }
             match exit_status {
                 Some(s) if s.success() => {
-                    *status_t.lock().unwrap() = JobStatus::Completed { code: s.code().unwrap_or(0) };
+                    *status_t.lock().unwrap() = JobStatus::Completed {
+                        code: s.code().unwrap_or(0),
+                    };
                 }
                 Some(s) => {
                     *status_t.lock().unwrap() = JobStatus::Failed { code: s.code() };

@@ -764,7 +764,12 @@ mod tests {
         // The /res mount is read-write so /res/web can write back; MCP
         // resources still have no write API, which surfaces as EROFS.
         assert_eq!(
-            errno(&table.write("/res/mcp/demo/resource", b"x").await.unwrap_err()),
+            errno(
+                &table
+                    .write("/res/mcp/demo/resource", b"x")
+                    .await
+                    .unwrap_err()
+            ),
             Errno::EROFS
         );
     }

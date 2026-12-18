@@ -225,9 +225,8 @@ async fn read(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorD
         .get("selector")
         .and_then(Value::as_str)
         .unwrap_or("raw");
-    let selector = crate::selector::parse_selector(selector_str).map_err(|error| {
-        ErrorData::invalid_params(error.to_string(), None)
-    })?;
+    let selector = crate::selector::parse_selector(selector_str)
+        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
     let all_lines: Vec<&str> = text.lines().collect();
     let selected: Vec<&str> = match selector {
         crate::selector::Selector::Raw => all_lines,

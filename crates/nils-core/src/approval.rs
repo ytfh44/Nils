@@ -17,9 +17,7 @@ use crate::session::NilsSession;
 /// Tools whose approval tier is "read". Derived from the VFS spec: a tool is
 /// auto-allowed in ask mode when its tier resolves to read and the matrix
 /// permits reads.
-pub const AUTO_TOOLS: &[&str] = &[
-    "read", "ls", "grep", "glob", "help", "ns",
-];
+pub const AUTO_TOOLS: &[&str] = &["read", "ls", "grep", "glob", "help", "ns"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolTier {
@@ -46,6 +44,7 @@ fn target_path(call: &CallToolRequestParams) -> Option<&str> {
         .and_then(|value| value.as_str())
 }
 
+#[derive(Default)]
 pub struct NilsToolApproval {
     pub mode: ApprovalMode,
     pub matrix: ApprovalMatrix,
@@ -95,15 +94,6 @@ impl NilsToolApproval {
     }
 }
 
-impl Default for NilsToolApproval {
-    fn default() -> Self {
-        Self {
-            mode: ApprovalMode::default(),
-            matrix: ApprovalMatrix::default(),
-        }
-    }
-}
-
 #[async_trait]
 impl ToolApproval<NilsSession> for NilsToolApproval {
     async fn check(
@@ -132,15 +122,15 @@ impl ToolApproval<NilsSession> for NilsToolApproval {
             };
 
             // Shared target: consult the VFS spec for the call's target path.
-            if let Some(ToolTier::Write) = tier {
-                if let Some(path) = target_path(call) {
-                    let spec = session.mounts.spec(path);
-                    if !spec.is_read_write() {
-                        decisions.push(ApprovalDecision::Deny {
-                            reason: format!("read-only mount: {path}"),
-                        });
-                        continue;
-                    }
+            if let Some(ToolTier::Write) = tier
+                && let Some(path) = target_path(call)
+            {
+                let spec = session.mounts.spec(path);
+                if !spec.is_read_write() {
+                    decisions.push(ApprovalDecision::Deny {
+                        reason: format!("read-only mount: {path}"),
+                    });
+                    continue;
                 }
             }
 
