@@ -23,6 +23,14 @@
 | D15 | `nils`/`nils run` start `nilsd` automatically | `nils-cli` |
 | D16 | `clap` + `ratatui 0.30` + `crossterm 0.29` | CLI/TUI |
 | D17 | English-only comments and documentation; Apache-2.0 | whole repository |
+| D18 | Per-session FUSE namespace wired at runtime; `Mode::{Fuse,Vfs}` (implements D10) | `nils-core::namespace`, `nils-vfs::fuse` |
+| D19 | `ns` model tool (read tier): mounts + generation + mode | `nils-core::tools` |
+| D20 | broker = `nils tool` CLI + `nils/tool/call` WS; ephemeral, session-scoped; audit at `state_dir/audit/broker.jsonl` | `nils-core::broker`, `nils-acp`, `nils-cli` |
+| D21 | Hybrid approval channel (TTY -> session client -> deny+next); recursion guard depth>=1 | `nils-core::broker`, `nils-acp` |
+| D22 | Sandbox default-on for agent-spawned children: landlock (policy from Spec) + seccomp baseline + netns; nilsd installs before exec; MCP stdio children a recorded gap | `nils-sandbox` |
+| D23 | CLI discovery: config-only `[cli.tools.*]`; broker-tool exposure only; subcommand-level tools from top-level `--help`, raw argv; sha256 pin | `nils-tools`, `nils-core::config` |
+| D24 | `/proc/exec` device verb: write=launch (exec-tier approval per launch), read=history | `nils-vfs::proc` |
+| D25 | JobRegistry gains cwd/env hooks (resolves the 0004 section 9 limitation) | `nils-core::jobs` |
 
 ## 2. Branches
 
@@ -66,3 +74,8 @@ Sandbox (seccomp/landlock/bwrap), subagents, scheduler, recipes, skills/hooks/pl
 - D6/D7/D9 (mounts): change only `nils-vfs`'s `MountTable` and the `fuse` visibility policy; the tool interface stays.
 - D12 (storage): replace `NilsStore`'s `SessionLoader/EffectHandler` implementations; the event schema stays.
 - D14 (approval): `NilsToolApproval` + config `[approval] mode`; never touch FUSE.
+- D18/D19 (namespace): mount lifecycle lives in `nils-core::namespace`; `nils-vfs` keeps `MountTable` and FUSE pure.
+- D20/D21 (broker): the broker lives in `nils-core` behind the `BrokerApproval` trait; `nils-acp` implements the round-trip; never append broker calls to a conversation.
+- D22 (sandbox): policy derives from the `MountTable` `Spec` in `nils-sandbox`; install only via `sandboxed_command()`; never sandbox `nilsd` itself.
+- D23 (discovery): the registry lives in `nils-tools`; config-only source; never expose discovered CLIs in the model schema list.
+- D24 (exec verb): `/proc/exec` launches go through the broker exec pipeline; every launch is its own exec-tier event.
