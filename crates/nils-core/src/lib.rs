@@ -4,6 +4,7 @@ pub mod agent;
 pub mod approval;
 pub mod config;
 pub mod effect;
+pub mod jobs;
 pub mod estimator;
 pub mod machine;
 pub mod prompt;
@@ -20,6 +21,7 @@ pub use config::{
 };
 pub use selector::{Selector, SelectorError, parse_selector};
 pub use session::NilsSession;
+pub use jobs::{Job, JobError, JobId, JobRegistry, JobStatus, RingBuffer};
 pub use store::{NilsStore, SessionInfo};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

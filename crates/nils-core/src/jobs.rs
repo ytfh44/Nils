@@ -1,0 +1,596 @@
+use std::collections::HashMap;
+use std::io;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::task::JoinHandle;
+
+/// Identifier for a spawned job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JobId(pub u64);
+
+impl JobId {
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for JobId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "job-{}", self.0)
+    }
+}
+
+impl From<u64> for JobId {
+    fn from(v: u64) -> Self {
+        Self(v)
+    }
+}
+
+impl From<JobId> for u64 {
+    fn from(v: JobId) -> Self {
+        v.0
+    }
+}
+
+impl std::ops::Deref for JobId {
+    type Target = u64;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq<u64> for JobId {
+    fn eq(&self, other: &u64) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<JobId> for u64 {
+    fn eq(&self, other: &JobId) -> bool {
+        *self == other.0
+    }
+}
+
+/// Status of a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStatus {
+    Pending,
+    Running,
+    Completed { code: i32 },
+    Failed { code: Option<i32> },
+    Cancelled,
+    TimedOut,
+}
+
+impl JobStatus {
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+    pub fn is_completed(&self) -> bool {
+        matches!(self, Self::Completed { .. })
+    }
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+    pub fn is_timed_out(&self) -> bool {
+        matches!(self, Self::TimedOut)
+    }
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Completed { .. } | Self::Failed { .. } | Self::Cancelled | Self::TimedOut)
+    }
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Completed { code } => Some(*code),
+            Self::Failed { code } => *code,
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed { .. } => "completed",
+            Self::Failed { .. } => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+/// Backwards-compatible aliases.
+pub type JobState = JobStatus;
+pub type JobPhase = JobStatus;
+pub type JobStateKind = JobStatus;
+
+/// A ring buffer of captured output lines.
+#[derive(Debug, Clone)]
+pub struct RingBuffer {
+    capacity: usize,
+    lines: std::collections::VecDeque<String>,
+}
+
+impl RingBuffer {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            lines: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn push(&mut self, line: impl Into<String>) {
+        if self.lines.len() >= self.capacity {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line.into());
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.iter().cloned().collect()
+    }
+
+    pub fn to_string(&self) -> String {
+        self.lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn as_str(&self) -> String {
+        self.to_string()
+    }
+
+    pub fn snapshot(&self) -> String {
+        self.to_string()
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+}
+
+impl Default for RingBuffer {
+    fn default() -> Self {
+        Self::new(1000)
+    }
+}
+
+impl std::fmt::Display for RingBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.to_string())
+    }
+}
+
+/// Error returned by registry operations.
+#[derive(Debug, Error)]
+pub enum JobError {
+    #[error("job not found: {0}")]
+    NotFound(JobId),
+    #[error("spawn failed: {0}")]
+    Spawn(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Alias.
+pub type JobRegistryError = JobError;
+
+pub struct JobRegistry {
+    inner: Arc<Mutex<Inner>>,
+}
+
+struct Inner {
+    jobs: HashMap<JobId, Arc<Job>>,
+    next: u64,
+    capacity: usize,
+}
+
+pub struct Job {
+    pub id: JobId,
+    pub command: String,
+    status: Arc<Mutex<JobStatus>>,
+    stdout: Arc<Mutex<RingBuffer>>,
+    stderr: Arc<Mutex<RingBuffer>>,
+    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Job {
+    pub fn id(&self) -> JobId {
+        self.id
+    }
+    pub fn status(&self) -> JobStatus {
+        *self.status.lock().unwrap()
+    }
+    pub fn stdout(&self) -> String {
+        self.stdout.lock().unwrap().to_string()
+    }
+    pub fn stderr(&self) -> String {
+        self.stderr.lock().unwrap().to_string()
+    }
+    pub fn output(&self) -> String {
+        let mut s = self.stdout();
+        let e = self.stderr();
+        if !e.is_empty() {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(&e);
+        }
+        s
+    }
+    pub fn stdout_lines(&self) -> Vec<String> {
+        self.stdout.lock().unwrap().lines()
+    }
+    pub fn stderr_lines(&self) -> Vec<String> {
+        self.stderr.lock().unwrap().lines()
+    }
+    pub fn ring_stdout(&self) -> Arc<Mutex<RingBuffer>> {
+        self.stdout.clone()
+    }
+    pub fn ring_stderr(&self) -> Arc<Mutex<RingBuffer>> {
+        self.stderr.clone()
+    }
+    pub fn is_running(&self) -> bool {
+        self.status().is_running() || self.status().is_pending()
+    }
+    pub fn is_finished(&self) -> bool {
+        self.status().is_finished()
+    }
+    pub fn exit_code(&self) -> Option<i32> {
+        self.status().exit_code()
+    }
+}
+
+impl JobRegistry {
+    pub fn new() -> Self {
+        Self::with_capacity(1000)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                jobs: HashMap::new(),
+                next: 1,
+                capacity: capacity.max(1),
+            })),
+        }
+    }
+
+    pub fn default_capacity() -> usize {
+        1000
+    }
+
+    fn capacity(&self) -> usize {
+        self.inner.lock().unwrap().capacity
+    }
+
+    pub async fn spawn(&self, command: impl Into<String>) -> Result<JobId, JobError> {
+        self.spawn_shell(command.into()).await
+    }
+
+    pub async fn spawn_shell(&self, command: String) -> Result<JobId, JobError> {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(&command);
+        self.spawn_command_inner(cmd, command).await
+    }
+
+    pub async fn spawn_command<I>(&self, program: impl AsRef<str>, args: I) -> Result<JobId, JobError>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let program = program.as_ref().to_string();
+        let collected: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
+        let mut cmd = Command::new(&program);
+        cmd.args(&collected);
+        let desc = if collected.is_empty() {
+            program.clone()
+        } else {
+            format!("{} {}", program, collected.join(" "))
+        };
+        self.spawn_command_inner(cmd, desc).await
+    }
+
+    async fn spawn_command_inner(&self, mut cmd: Command, desc: String) -> Result<JobId, JobError> {
+        let capacity = self.capacity();
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+
+        let mut child = cmd.spawn()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let child = Arc::new(Mutex::new(Some(child)));
+
+        let id = {
+            let mut inner = self.inner.lock().unwrap();
+            let id = JobId(inner.next);
+            inner.next += 1;
+            id
+        };
+
+        let status = Arc::new(Mutex::new(JobStatus::Running));
+        let stdout_ring = Arc::new(Mutex::new(RingBuffer::new(capacity)));
+        let stderr_ring = Arc::new(Mutex::new(RingBuffer::new(capacity)));
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let status_t = status.clone();
+        let stdout_t = stdout_ring.clone();
+        let stderr_t = stderr_ring.clone();
+        let child_t = child.clone();
+        let cancelled_t = cancelled.clone();
+
+        let task = tokio::spawn(async move {
+            async fn read_stream(
+                stream: Option<tokio::process::ChildStdout>,
+                buf: Arc<Mutex<RingBuffer>>,
+            ) {
+                if let Some(s) = stream {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        buf.lock().unwrap().push(line);
+                    }
+                }
+            }
+            // handle stderr type
+            let stderr_stream = stderr; // Option<ChildStderr>
+            let stdout_fut = read_stream(stdout, stdout_t.clone());
+            let stderr_fut = async {
+                if let Some(s) = stderr_stream {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        stderr_t.lock().unwrap().push(line);
+                    }
+                }
+            };
+            tokio::join!(stdout_fut, stderr_fut);
+
+            let exit_status = {
+                let child_opt = child_t.lock().unwrap().take();
+                if let Some(mut c) = child_opt {
+                    c.wait().await.ok()
+                } else {
+                    None
+                }
+            };
+
+            if cancelled_t.load(Ordering::SeqCst) {
+                *status_t.lock().unwrap() = JobStatus::Cancelled;
+                return;
+            }
+            match exit_status {
+                Some(s) if s.success() => {
+                    *status_t.lock().unwrap() = JobStatus::Completed { code: s.code().unwrap_or(0) };
+                }
+                Some(s) => {
+                    *status_t.lock().unwrap() = JobStatus::Failed { code: s.code() };
+                }
+                None => {
+                    if cancelled_t.load(Ordering::SeqCst) {
+                        *status_t.lock().unwrap() = JobStatus::Cancelled;
+                    } else {
+                        *status_t.lock().unwrap() = JobStatus::Failed { code: None };
+                    }
+                }
+            }
+        });
+
+        let task_handle = Arc::new(Mutex::new(Some(task)));
+
+        let job = Arc::new(Job {
+            id,
+            command: desc,
+            status,
+            stdout: stdout_ring,
+            stderr: stderr_ring,
+            child,
+            task: task_handle,
+            cancelled,
+        });
+
+        self.inner.lock().unwrap().jobs.insert(id, job);
+        Ok(id)
+    }
+
+    pub fn get(&self, id: JobId) -> Result<Arc<Job>, JobError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .jobs
+            .get(&id)
+            .cloned()
+            .ok_or(JobError::NotFound(id))
+    }
+
+    pub fn status(&self, id: JobId) -> Option<JobStatus> {
+        self.get(id).ok().map(|j| j.status())
+    }
+
+    pub fn stdout(&self, id: JobId) -> Option<String> {
+        self.get(id).ok().map(|j| j.stdout())
+    }
+
+    pub fn stderr(&self, id: JobId) -> Option<String> {
+        self.get(id).ok().map(|j| j.stderr())
+    }
+
+    pub fn output(&self, id: JobId) -> Option<String> {
+        self.get(id).ok().map(|j| j.output())
+    }
+
+    pub fn cancel(&self, id: JobId) -> Result<(), JobError> {
+        let job = self.get(id)?;
+        job.cancelled.store(true, Ordering::SeqCst);
+        {
+            let mut guard = job.child.lock().unwrap();
+            if let Some(child) = guard.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+        {
+            let mut guard = job.task.lock().unwrap();
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+        *job.status.lock().unwrap() = JobStatus::Cancelled;
+        Ok(())
+    }
+
+    pub fn kill(&self, id: JobId) -> Result<(), JobError> {
+        self.cancel(id)
+    }
+
+    pub fn terminate(&self, id: JobId) -> Result<(), JobError> {
+        self.cancel(id)
+    }
+
+    pub async fn cancel_async(&self, id: JobId) -> Result<(), JobError> {
+        self.cancel(id)
+    }
+
+    pub async fn kill_async(&self, id: JobId) -> Result<(), JobError> {
+        self.cancel(id)
+    }
+
+    pub fn remove(&self, id: JobId) -> bool {
+        self.inner.lock().unwrap().jobs.remove(&id).is_some()
+    }
+
+    pub fn list(&self) -> Vec<JobId> {
+        self.inner.lock().unwrap().jobs.keys().copied().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().jobs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn contains(&self, id: JobId) -> bool {
+        self.inner.lock().unwrap().jobs.contains_key(&id)
+    }
+
+    pub async fn wait(&self, id: JobId) -> Result<JobStatus, JobError> {
+        // poll until finished
+        loop {
+            let status = self.status(id).ok_or(JobError::NotFound(id))?;
+            if status.is_finished() {
+                return Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub async fn join(&self, id: JobId) -> Result<JobStatus, JobError> {
+        self.wait(id).await
+    }
+
+    pub fn job(&self, id: JobId) -> Option<Arc<Job>> {
+        self.get(id).ok()
+    }
+
+    pub fn get_job(&self, id: JobId) -> Option<Arc<Job>> {
+        self.job(id)
+    }
+}
+
+impl Default for JobRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for JobRegistry {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+// Free functions? None.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawn_captures_stdout() {
+        let reg = JobRegistry::new();
+        let id = reg.spawn("echo hello").await.unwrap();
+        let status = reg.wait(id).await.unwrap();
+        assert!(status.is_completed(), "{:?}", status);
+        let out = reg.stdout(id).unwrap();
+        assert!(out.contains("hello"), "out={}", out);
+    }
+
+    #[tokio::test]
+    async fn spawn_command_captures() {
+        let reg = JobRegistry::new();
+        let id = reg.spawn_command("echo", &["world"]).await.unwrap();
+        let status = reg.wait(id).await.unwrap();
+        assert!(status.is_completed());
+        assert!(reg.stdout(id).unwrap().contains("world"));
+    }
+
+    #[tokio::test]
+    async fn cancel_running_job() {
+        let reg = JobRegistry::new();
+        let id = reg.spawn("sleep 5").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        reg.cancel(id).unwrap();
+        let status = reg.status(id).unwrap();
+        assert!(status.is_cancelled(), "{:?}", status);
+    }
+
+    #[tokio::test]
+    async fn stderr_capture() {
+        let reg = JobRegistry::new();
+        let id = reg.spawn("sh -c 'echo err 1>&2'").await.unwrap();
+        reg.wait(id).await.unwrap();
+        assert!(reg.stderr(id).unwrap().contains("err"));
+    }
+
+    #[tokio::test]
+    async fn ring_buffer_bounds() {
+        let mut rb = RingBuffer::new(2);
+        rb.push("a");
+        rb.push("b");
+        rb.push("c");
+        assert_eq!(rb.lines(), vec!["b".to_string(), "c".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn failed_status_on_nonzero() {
+        let reg = JobRegistry::new();
+        let id = reg.spawn("sh -c 'exit 3'").await.unwrap();
+        let status = reg.wait(id).await.unwrap();
+        assert!(status.is_failed());
+        assert_eq!(status.exit_code(), Some(3));
+    }
+}

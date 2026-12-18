@@ -6,12 +6,14 @@ use oi_kit_agent::machine::MachineSession;
 use oi_kit_provider_types::conversation::Conversation;
 
 use crate::config::ApprovalMode;
+use crate::jobs::JobRegistry;
 
 #[derive(Clone)]
 pub struct NilsSession {
     pub id: String,
     pub workspace: PathBuf,
     pub mounts: Arc<MountTable>,
+    pub jobs: Arc<JobRegistry>,
     pub provider: String,
     pub model: String,
     pub mode: ApprovalMode,
@@ -32,6 +34,7 @@ impl NilsSession {
             id: id.into(),
             workspace,
             mounts,
+            jobs: Arc::new(JobRegistry::new()),
             provider: provider.into(),
             model: model.into(),
             mode,
