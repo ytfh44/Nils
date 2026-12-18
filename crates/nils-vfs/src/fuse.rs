@@ -39,6 +39,25 @@ struct Buffer {
     data: Vec<u8>,
 }
 
+/// Permission bits for a path, derived only from the mount [`Spec`].
+///
+/// Read-only mounts advertise `0o444` so the kernel refuses writes before
+/// they ever reach a provider, while writable mounts advertise `0o644`.
+/// The `/proc` device mount is read-write, so its files stay writable and a
+/// write to the `kill` leaf reaches the provider; writes to the other leaves
+/// are rejected by the provider itself. Directories always advertise `0o755`,
+/// since traversal is independent of the mount policy. No path prefix is
+/// special-cased here: the spec of the longest matching mount decides.
+fn perm(directory: bool, spec: &Spec) -> u16 {
+    if directory {
+        0o755
+    } else if spec.is_read_only() {
+        0o444
+    } else {
+        0o644
+    }
+}
+
 struct State {
     paths: HashMap<u64, String>,
     inos: HashMap<String, u64>,
@@ -150,14 +169,7 @@ impl NilsFs {
     fn attr(&self, req: &Request, ino: u64, stat: &Stat, path: &str) -> FileAttr {
         let directory = stat.kind == EntryKind::Directory;
         let spec: Spec = self.table.spec(path);
-        let read_only = spec.is_read_only();
-        let perm = if directory {
-            0o755
-        } else if read_only {
-            0o444
-        } else {
-            0o644
-        };
+        let perm = perm(directory, &spec);
         let now = SystemTime::now();
         FileAttr {
             ino: INodeNo(ino),
@@ -381,6 +393,10 @@ impl Filesystem for NilsFs {
         bytes[start..start + data.len()].copy_from_slice(data);
         match self.runtime.block_on(self.table.write(&path, &bytes)) {
             Ok(_) => reply.written(data.len() as u32),
+            // Provider-level rejections (for example a write to a `/proc`
+            // status leaf, which the device mount only accepts on `kill`,
+            // or an unknown job) map through the same errno helper as every
+            // other mount instead of leaking Rust-level error detail.
             Err(error) => reply.error(errno(&error)),
         }
     }
@@ -673,5 +689,103 @@ mod tests {
         );
         std::fs::remove_file(mountpoint.join("work/dir/moved.txt")).unwrap();
         drop(mount);
+    }
+
+    /// Minimal job registry exposing one running job for `/proc`.
+    struct FakeJobs;
+
+    impl crate::proc::Jobs for FakeJobs {
+        fn list(&self) -> Vec<String> {
+            vec!["job-1".to_string()]
+        }
+
+        fn status(&self, id: &str) -> Option<String> {
+            (id == "job-1").then(|| "running".to_string())
+        }
+
+        fn command(&self, id: &str) -> Option<String> {
+            (id == "job-1").then(|| "sleep 1".to_string())
+        }
+
+        fn stdout(&self, id: &str) -> Option<String> {
+            (id == "job-1").then(|| "hello\n".to_string())
+        }
+
+        fn stderr(&self, id: &str) -> Option<String> {
+            (id == "job-1").then(String::new)
+        }
+
+        fn cancel(&self, id: &str) -> bool {
+            id == "job-1"
+        }
+    }
+
+    fn table_with_proc() -> (tempfile::TempDir, MountTable) {
+        let workspace = tempfile::tempdir().unwrap();
+        let table = MountTable::new(workspace.path()).unwrap();
+        table.attach_jobs(Arc::new(FakeJobs));
+        (workspace, table)
+    }
+
+    #[test]
+    fn perms_are_derived_from_mount_specs() {
+        let (_workspace, table) = table_with_proc();
+        // `/proc` is a read-write device mount: files stay writable so a
+        // write to `kill` reaches the provider; the provider rejects writes
+        // to the informational leaves and those surface as EROFS.
+        assert!(!table.spec("/proc/job-1/kill").is_read_only());
+        assert_eq!(perm(false, &table.spec("/proc/job-1/kill")), 0o644);
+        assert_eq!(perm(false, &table.spec("/proc/job-1/stdout")), 0o644);
+        assert_eq!(perm(true, &table.spec("/proc")), 0o755);
+        // Read-only mounts advertise 0o444, independent of the path: the
+        // same `ProcProvider` mounted under a read-only policy is blocked.
+        table.add(
+            "/jobs-ro",
+            Arc::new(crate::proc::ProcProvider::new(Arc::new(FakeJobs))),
+            crate::Policy::ReadOnly,
+        );
+        assert!(!table.spec("/proc/job-1/kill").is_read_only());
+        assert!(table.spec("/jobs-ro/job-1/kill").is_read_only());
+        assert_eq!(perm(false, &table.spec("/jobs-ro/job-1/kill")), 0o444);
+        assert!(table.spec("/help/README.md").is_read_only());
+        assert_eq!(perm(false, &table.spec("/help/README.md")), 0o444);
+        // Writable mounts advertise 0o644.
+        assert_eq!(perm(false, &table.spec("/work/seed.txt")), 0o644);
+        assert_eq!(perm(false, &table.spec("/mem/note")), 0o644);
+    }
+
+    #[tokio::test]
+    async fn proc_errors_map_through_errno() {
+        let (_workspace, table) = table_with_proc();
+        // Reading a job leaf works through the device mount.
+        assert_eq!(
+            table.read("/proc/job-1/stdout").await.unwrap().bytes,
+            b"hello\n"
+        );
+        // `kill` accepts a write because the mount spec is read-write...
+        table.write("/proc/job-1/kill", b"").await.unwrap();
+        // ...while the informational leaves are read-only at the provider.
+        assert_eq!(
+            errno(&table.write("/proc/job-1/stdout", b"x").await.unwrap_err()),
+            Errno::EROFS
+        );
+        assert_eq!(
+            errno(&table.read("/proc/job-1/kill").await.unwrap_err()),
+            Errno::EROFS
+        );
+        // Unknown jobs surface as ENOENT, never EIO.
+        assert_eq!(
+            errno(&table.write("/proc/job-404/kill", b"").await.unwrap_err()),
+            Errno::ENOENT
+        );
+        assert_eq!(
+            errno(&table.read("/proc/job-404/status").await.unwrap_err()),
+            Errno::ENOENT
+        );
+        // The job tree lists through the same mount table readdir uses.
+        let listed = table.list_path("/proc").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "job-1");
+        assert_eq!(listed[0].kind, EntryKind::Directory);
     }
 }

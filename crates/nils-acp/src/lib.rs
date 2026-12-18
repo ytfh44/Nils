@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use nils_core::agent::NilsAgent;
 use nils_core::{ApprovalMatrix, ApprovalMode, NilsConfig};
+use nils_vfs::{Backing, MountInfo, MountTable, Policy, Scope};
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::machine::SessionLoader;
 use oi_kit_provider_types::conversation::message::MessageContent;
@@ -198,55 +199,7 @@ pub async fn serve_peer(
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 match agent.store().load(session_id).await {
-                    Ok(session) => {
-                        let mounts = session
-                            .mounts
-                            .list()
-                            .into_iter()
-                            .map(|mount| {
-                                json!({
-                                    "point": mount.point,
-                                    "scheme": mount.scheme,
-                                    "policy": if mount.spec.policy == nils_vfs::Policy::ReadOnly { "ro" } else { "rw" },
-"backing": match mount.spec.backing {
-    nils_vfs::Backing::File => "file",
-    nils_vfs::Backing::Virtual => "virtual",
-    nils_vfs::Backing::Remote => "remote",
-    nils_vfs::Backing::Device => "device",
-},
-"scope": match mount.spec.scope {
-    nils_vfs::Scope::Workspace => "workspace",
-    nils_vfs::Scope::Sandbox => "sandbox",
-    nils_vfs::Scope::Coordination => "coordination",
-},
-"immutable": mount.spec.immutable,
-"spec": {
-    "backing": match mount.spec.backing {
-        nils_vfs::Backing::File => "file",
-        nils_vfs::Backing::Virtual => "virtual",
-        nils_vfs::Backing::Remote => "remote",
-        nils_vfs::Backing::Device => "device",
-    },
-    "immutable": mount.spec.immutable,
-    "scope": match mount.spec.scope {
-        nils_vfs::Scope::Workspace => "workspace",
-        nils_vfs::Scope::Sandbox => "sandbox",
-        nils_vfs::Scope::Coordination => "coordination",
-    },
-    "policy": if mount.spec.policy == nils_vfs::Policy::ReadOnly { "ro" } else { "rw" }
-}
-                                })
-                            })
-                            .collect::<Vec<_>>();
-                        reply(
-                            &tx,
-                            id,
-                            json!({
-                                "mounts": mounts,
-                                "generation": session.mounts.generation()
-                            }),
-                        );
-                    }
+                    Ok(session) => reply(&tx, id, ns_list_payload(&session.mounts)),
                     Err(error) => error_reply(&tx, id, -32000, error.to_string()),
                 }
             }
@@ -323,6 +276,58 @@ fn config_get_payload(
         "model": model,
         "mode": mode,
         "approval": matrix,
+    })
+}
+
+fn policy_name(policy: Policy) -> &'static str {
+    match policy {
+        Policy::ReadOnly => "ro",
+        Policy::ReadWrite => "rw",
+    }
+}
+
+fn backing_name(backing: Backing) -> &'static str {
+    match backing {
+        Backing::File => "file",
+        Backing::Virtual => "virtual",
+        Backing::Remote => "remote",
+        Backing::Device => "device",
+    }
+}
+
+fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Workspace => "workspace",
+        Scope::Sandbox => "sandbox",
+        Scope::Coordination => "coordination",
+    }
+}
+
+/// Serializes one mount for `nils/ns/list`, both at the top level and in
+/// `spec`, so clients can read either shape.
+fn mount_json(mount: &MountInfo) -> Value {
+    let spec = mount.spec;
+    json!({
+        "point": mount.point,
+        "scheme": mount.scheme,
+        "policy": policy_name(spec.policy),
+        "backing": backing_name(spec.backing),
+        "scope": scope_name(spec.scope),
+        "immutable": spec.immutable,
+        "spec": {
+            "backing": backing_name(spec.backing),
+            "immutable": spec.immutable,
+            "scope": scope_name(spec.scope),
+            "policy": policy_name(spec.policy),
+        }
+    })
+}
+
+/// `nils/ns/list` result: every mount with its fully resolved spec.
+fn ns_list_payload(mounts: &MountTable) -> Value {
+    json!({
+        "mounts": mounts.list().iter().map(mount_json).collect::<Vec<_>>(),
+        "generation": mounts.generation(),
     })
 }
 
@@ -561,5 +566,138 @@ mod tests {
         assert_eq!(payload["approval"]["write"], "ask");
         assert_eq!(payload["approval"]["exec"], "ask");
         assert_eq!(payload["mode"], "ask");
+    }
+
+    use nils_core::NilsStore;
+    use nils_core::provider::MockProvider;
+    use oi_kit_provider_types::model::ModelConfig;
+
+    fn mock_agent(state_root: std::path::PathBuf) -> NilsAgent {
+        let store = Arc::new(NilsStore::with_mcp(state_root, Vec::new()));
+        NilsAgent::new(
+            store,
+            Arc::new(MockProvider),
+            ModelConfig::new("mock-model"),
+            ApprovalMode::Auto,
+            ApprovalMatrix::default(),
+            1,
+        )
+    }
+
+    /// A session created through the store attaches a job registry, which
+    /// in turn mounts the `/proc` device provider.
+    #[test]
+    fn ns_list_reports_proc_mount_of_session_with_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = NilsStore::with_mcp(dir.path().join("state"), Vec::new());
+        let session = store
+            .create(workspace, "mock", "mock-model", ApprovalMode::Auto, None)
+            .unwrap();
+
+        let payload = ns_list_payload(&session.mounts);
+        let mounts = payload.get("mounts").and_then(Value::as_array).unwrap();
+        let proc_mounts: Vec<&Value> = mounts
+            .iter()
+            .filter(|mount| mount.get("point").and_then(Value::as_str) == Some("/proc"))
+            .collect();
+        assert_eq!(proc_mounts.len(), 1, "one /proc mount: {payload}");
+        let proc_mount = proc_mounts[0];
+        assert_eq!(
+            proc_mount.get("scheme").and_then(Value::as_str),
+            Some("proc")
+        );
+        assert_eq!(proc_mount.get("policy").and_then(Value::as_str), Some("rw"));
+        assert_eq!(
+            proc_mount.get("backing").and_then(Value::as_str),
+            Some("device")
+        );
+        assert_eq!(
+            proc_mount.get("scope").and_then(Value::as_str),
+            Some("workspace")
+        );
+        assert_eq!(
+            proc_mount.get("immutable").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            proc_mount
+                .get("spec")
+                .and_then(|spec| spec.get("policy"))
+                .and_then(Value::as_str),
+            Some("rw")
+        );
+        assert_eq!(
+            proc_mount
+                .get("spec")
+                .and_then(|spec| spec.get("backing"))
+                .and_then(Value::as_str),
+            Some("device")
+        );
+        assert!(
+            payload
+                .get("generation")
+                .and_then(Value::as_u64)
+                .is_some_and(|generation| generation >= 2),
+            "attaching jobs bumps the mount generation: {payload}"
+        );
+        // The provider is a real mount point of the session, not a bare
+        // list entry.
+        assert!(session.mounts.is_mount_point("/proc"));
+        assert_eq!(session.mounts.mount_points().len(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ns_list_rpc_returns_proc_device_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let agent = mock_agent(dir.path().join("state"));
+        let session_id = agent.create_session(workspace, None).unwrap().id;
+        let agent = Arc::new(agent);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+        let peer = tokio::spawn(async move {
+            serve_peer(agent, &mut incoming_rx, tx, SessionRegistry::default()).await
+        });
+        incoming_tx
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "nils/ns/list",
+                "params": { "sessionId": session_id }
+            }))
+            .unwrap();
+        drop(incoming_tx);
+        peer.await.unwrap().unwrap();
+
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response["id"], json!(7));
+        let mounts = response
+            .pointer("/result/mounts")
+            .and_then(Value::as_array)
+            .unwrap();
+        let proc_mount = mounts
+            .iter()
+            .find(|mount| mount.get("point").and_then(Value::as_str) == Some("/proc"))
+            .unwrap_or_else(|| panic!("/proc missing from {response}"));
+        assert_eq!(
+            proc_mount.get("scheme").and_then(Value::as_str),
+            Some("proc")
+        );
+        assert_eq!(proc_mount.get("policy").and_then(Value::as_str), Some("rw"));
+        assert_eq!(
+            proc_mount.get("backing").and_then(Value::as_str),
+            Some("device")
+        );
+        assert_eq!(
+            proc_mount
+                .get("spec")
+                .and_then(|spec| spec.get("policy"))
+                .and_then(Value::as_str),
+            Some("rw")
+        );
     }
 }
