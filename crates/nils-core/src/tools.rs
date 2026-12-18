@@ -57,6 +57,21 @@ fn definitions() -> Vec<Tool> {
             }),
         ),
         tool(
+            "edit",
+            "Replace an exact old_string with new_string in a file under /work or /mem.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                    "replace_all": {"type": "boolean"}
+                },
+                "required": ["path", "old_string", "new_string"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "ls",
             "List a directory under /work, /mem, /res or /help.",
             json!({
@@ -134,6 +149,7 @@ impl ToolProvider<NilsSession> for NilsToolProvider {
         let result = match call.name.as_ref() {
             "read" => read(session, &args).await,
             "write" => write(session, &args).await,
+            "edit" => edit(session, &args).await,
             "ls" => ls(session, &args).await,
             "grep" => grep(session, &args).await,
             "glob" => glob(session, &args).await,
@@ -255,6 +271,68 @@ async fn write(session: &NilsSession, args: &JsonObject) -> Result<String, Error
         .await
         .map_err(vfs_error)?;
     Ok(format!("wrote {} bytes to {}", result.bytes, path))
+}
+
+async fn edit(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
+    let path = vfs_path(session, &text_arg(args, "path")?)?;
+    let old_string = text_arg(args, "old_string")?;
+    let new_string = text_arg(args, "new_string")?;
+    if old_string.is_empty() {
+        return Err(ErrorData::invalid_params(
+            "old_string must not be empty",
+            None,
+        ));
+    }
+    let spec = session.mounts.spec(&path);
+    if !spec.is_read_write() {
+        return Err(vfs_error(nils_vfs::VfsError::ReadOnly {
+            path: path.clone(),
+        }));
+    }
+    let result = session.mounts.read(&path).await.map_err(vfs_error)?;
+    if result.bytes.len() > 1024 * 1024 {
+        return Err(ErrorData::invalid_params(
+            "file is larger than 1 MB; edit is not supported",
+            None,
+        ));
+    }
+    let content = String::from_utf8(result.bytes).map_err(|_| {
+        ErrorData::invalid_params(
+            "file is not valid UTF-8; edit is not supported for binary files",
+            None,
+        )
+    })?;
+    let replace_all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let occurrences = content.matches(&old_string).count();
+    if occurrences == 0 {
+        return Err(ErrorData::invalid_params(
+            format!("old_string not found in {path}"),
+            None,
+        ));
+    }
+    if occurrences > 1 && !replace_all {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "old_string matches {occurrences} places in {path}; pass replace_all to replace all of them"
+            ),
+            None,
+        ));
+    }
+    let updated = if replace_all {
+        content.replace(&old_string, &new_string)
+    } else {
+        content.replacen(&old_string, &new_string, 1)
+    };
+    session
+        .mounts
+        .write(&path, updated.as_bytes())
+        .await
+        .map_err(vfs_error)?;
+    let count = if replace_all { occurrences } else { 1 };
+    Ok(format!("edited {path}: replaced {count} occurrence(s)"))
 }
 
 async fn ls(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
