@@ -20,13 +20,13 @@ use crate::session::NilsSession;
 pub const AUTO_TOOLS: &[&str] = &["read", "ls", "grep", "glob", "help", "ns"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolTier {
+pub enum ToolTier {
     Read,
     Write,
     Exec,
 }
 
-fn classify(name: &str) -> Option<ToolTier> {
+pub fn classify(name: &str) -> Option<ToolTier> {
     match name {
         "read" | "ls" | "grep" | "glob" | "help" | "ns" => Some(ToolTier::Read),
         // edit mutates an existing file, so it shares the write tier with

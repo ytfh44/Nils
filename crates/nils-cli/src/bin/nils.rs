@@ -4,8 +4,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use futures::{SinkExt, StreamExt};
 use nils_core::config::{config_path, default_config_text, state_dir};
 use nils_core::{ApprovalMode, NilsAgent, NilsConfig, NilsStore};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -51,6 +54,27 @@ enum Command {
     },
     /// Check the local setup
     Doctor,
+    /// Call a broker tool over the daemon
+    Tool {
+        /// The tool name (one of the nine builtins; discovered CLIs arrive
+        /// in increment 3)
+        name: String,
+        /// Reserved for increment 3: subcommand/argv resolution for
+        /// discovered CLIs
+        subcommand: Vec<String>,
+        /// The tool arguments as a JSON object
+        #[arg(long)]
+        args: Option<String>,
+        /// Attach the call to a session (defaults to NILS_SESSION_ID)
+        #[arg(long)]
+        session: Option<String>,
+        /// The workspace for an ephemeral call
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Print the full outcome as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -98,6 +122,17 @@ async fn main() -> Result<()> {
         Some(Command::Sessions { action, id }) => sessions(&action, id)?,
         Some(Command::Config { action }) => config_command(&action)?,
         Some(Command::Doctor) => doctor()?,
+        Some(Command::Tool {
+            name,
+            subcommand,
+            args,
+            session,
+            workspace,
+            json,
+        }) => {
+            let code = tool_command(&name, subcommand, args, session, workspace, json).await;
+            std::process::exit(code);
+        }
     }
     Ok(())
 }
@@ -269,4 +304,266 @@ fn doctor() -> Result<()> {
         _ => println!("daemon   : not running"),
     }
     Ok(())
+}
+
+/// The nils tool subcommand (D20): one broker call over the daemon.
+///
+/// Exit codes: 0 ok, 1 tool error, 2 denied, 3 daemon/config/connection
+/// error. Errors go to stderr with a next step where known (0002 rule 7).
+async fn tool_command(
+    name: &str,
+    subcommand: Vec<String>,
+    args: Option<String>,
+    session: Option<String>,
+    workspace: Option<PathBuf>,
+    json_output: bool,
+) -> i32 {
+    if !subcommand.is_empty() {
+        eprintln!(
+            "nils tool: subcommand/argv passing is not implemented yet; it is reserved for increment 3 (discovered CLIs)"
+        );
+        eprintln!("next: pass tool arguments as a JSON object with --args");
+        return 3;
+    }
+    let args_value: Value = match args {
+        Some(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => {
+                eprintln!("nils tool: --args must be a JSON object");
+                eprintln!("next: pass the tool arguments as a JSON object with --args");
+                return 3;
+            }
+            Err(error) => {
+                eprintln!("nils tool: invalid --args JSON: {error}");
+                eprintln!("next: pass the tool arguments as a JSON object with --args");
+                return 3;
+            }
+        },
+        None => json!({}),
+    };
+    // The session comes from --session or the shell-injected environment.
+    let session = session.or_else(|| std::env::var("NILS_SESSION_ID").ok());
+    // The recursion depth comes from the shell-injected environment.
+    let depth = std::env::var("NILS_BROKER_DEPTH")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    let tty = std::io::stdin().is_terminal();
+    let cwd = std::env::current_dir().ok();
+    let pid = Some(std::process::id());
+    let ppid = current_ppid();
+
+    let info = match nils_acp::daemon::read() {
+        Some(info) if nils_acp::daemon::alive(&info) => info,
+        _ => match nils_acp::daemon::ensure() {
+            Ok(info) => info,
+            Err(error) => {
+                eprintln!("nils tool: daemon unavailable: {error}");
+                eprintln!("next: start it with `nils daemon start`");
+                return 3;
+            }
+        },
+    };
+    let mut socket = match tokio_tungstenite::connect_async(info.url()).await {
+        Ok((socket, _)) => socket,
+        Err(error) => {
+            eprintln!(
+                "nils tool: cannot connect to the daemon at {}: {error}",
+                info.url()
+            );
+            eprintln!("next: check `nils daemon status`");
+            return 3;
+        }
+    };
+    // The protocol does not require initialize before nils/tool/* (additive,
+    // consistent with the existing nils/* extensions), so the call goes
+    // straight out.
+    let request_id = "nils-tool-call";
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "nils/tool/call",
+        "params": {
+            "tool": name,
+            "args": args_value,
+            "session": session,
+            "workspace": workspace.map(|path| path.to_string_lossy().to_string()),
+            "depth": depth,
+            "tty": tty,
+            "cwd": cwd.as_ref().map(|path| path.to_string_lossy().to_string()),
+            "pid": pid,
+            "ppid": ppid,
+        }
+    });
+    if socket
+        .send(WsMessage::Text(request.to_string().into()))
+        .await
+        .is_err()
+    {
+        eprintln!("nils tool: the daemon closed the connection");
+        eprintln!("next: check `nils daemon status`");
+        return 3;
+    }
+    loop {
+        let message = match socket.next().await {
+            Some(Ok(message)) => message,
+            Some(Err(error)) => {
+                eprintln!("nils tool: daemon connection error: {error}");
+                eprintln!("next: check `nils daemon status`");
+                return 3;
+            }
+            None => {
+                eprintln!("nils tool: the daemon closed the connection before answering");
+                eprintln!("next: check `nils daemon status`");
+                return 3;
+            }
+        };
+        let text = match message {
+            WsMessage::Text(text) => text,
+            // Ping/Pong/Close/Binary carry no JSON-RPC payload for us.
+            _ => continue,
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if value.get("id").and_then(Value::as_str) == Some(request_id) {
+            if let Some(error) = value.get("error") {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                eprintln!("nils tool: daemon error: {message}");
+                return 3;
+            }
+            let Some(result) = value.get("result") else {
+                eprintln!("nils tool: the daemon sent no result");
+                return 3;
+            };
+            return finish_tool_outcome(result, json_output);
+        }
+        if value.get("method").and_then(Value::as_str) == Some("nils/tool/approval")
+            && let Err(error) = answer_approval(value.get("params"), &mut socket).await
+        {
+            eprintln!("nils tool: {error}");
+            return 3;
+        }
+        // Any other notification is ignored.
+    }
+}
+
+/// Answers one nils/tool/approval question (D21): prompts on a terminal,
+/// rejects otherwise, then sends nils/tool/approval_response.
+async fn answer_approval<S>(params: Option<&Value>, socket: &mut S) -> anyhow::Result<()>
+where
+    S: futures::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let request_id = params
+        .and_then(|params| params.get("request_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let tool = params
+        .and_then(|params| params.get("tool"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let decision = if std::io::stdin().is_terminal() {
+        eprintln!("nils broker approval: tool {tool}");
+        if let Some(args) = params
+            .and_then(|params| params.get("args_pretty"))
+            .and_then(Value::as_str)
+        {
+            eprintln!("args:");
+            eprintln!("{args}");
+        }
+        if let Some(prompt) = params
+            .and_then(|params| params.get("prompt"))
+            .and_then(Value::as_str)
+        {
+            eprintln!("{prompt}");
+        }
+        eprint!("Allow? [y]once [a]lways [n]eny: ");
+        let line = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            line
+        })
+        .await
+        .unwrap_or_default();
+        match line.trim() {
+            "y" => "allow_once",
+            "a" => "always_allow",
+            _ => "reject_once",
+        }
+    } else {
+        // A non-terminal caller cannot answer: reject (the broker denies
+        // with a next-step).
+        "reject_once"
+    };
+    let response = json!({
+        "jsonrpc": "2.0",
+        "method": "nils/tool/approval_response",
+        "params": { "request_id": request_id, "decision": decision }
+    });
+    socket
+        .send(WsMessage::Text(response.to_string().into()))
+        .await?;
+    Ok(())
+}
+
+/// Prints the outcome and maps it to the exit-code contract: 0 ok, 1 tool
+/// error, 2 denied.
+fn finish_tool_outcome(result: &Value, json_output: bool) -> i32 {
+    use std::io::Write;
+    let status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("error");
+    let content = result
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(result).unwrap_or_else(|_| content.to_string())
+        );
+    } else {
+        match status {
+            "ok" => {
+                if !content.is_empty() {
+                    print!("{content}");
+                    if !content.ends_with('\n') {
+                        println!();
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            // Tool errors and denials go to stderr so stdout stays clean.
+            _ => eprintln!("{content}"),
+        }
+    }
+    match status {
+        "ok" => 0,
+        "denied" => 2,
+        _ => 1,
+    }
+}
+
+/// The caller's parent process id, from /proc on Linux (audited with the
+/// call).
+fn current_ppid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(value) = line.strip_prefix("PPid:") {
+                return value.trim().parse().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }

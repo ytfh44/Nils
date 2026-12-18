@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::broker::{NilsBroker, NoApprovalChannel};
 use crate::config::{ApprovalMatrix, ApprovalMode, NilsConfig, state_dir};
 use crate::machine::build_machine;
 use crate::provider::build_provider;
@@ -43,6 +44,9 @@ pub struct NilsAgent {
     mode: ApprovalMode,
     matrix: ApprovalMatrix,
     max_turns: u32,
+    /// The broker (D20): typed tool calls from the control plane. The
+    /// approval channel is a seam (0005 section 4.6) injected at startup.
+    broker: Arc<NilsBroker>,
 }
 
 impl NilsAgent {
@@ -54,6 +58,18 @@ impl NilsAgent {
         matrix: ApprovalMatrix,
         max_turns: u32,
     ) -> Self {
+        // The broker starts with a closed approval channel: nils-core
+        // cannot reach the ACP router, so the daemon/stdio peer injects the
+        // real one at startup via `broker().set_approval` (0005 4.6). The
+        // audit dir is the store root's `audit` subdir, which is
+        // `state_dir/audit` in production.
+        let broker = Arc::new(NilsBroker::new(
+            store.clone(),
+            mode,
+            matrix.clone(),
+            Arc::new(NoApprovalChannel),
+            store.root().join("audit"),
+        ));
         Self {
             store,
             provider,
@@ -61,6 +77,7 @@ impl NilsAgent {
             mode,
             matrix,
             max_turns,
+            broker,
         }
     }
 
@@ -89,6 +106,10 @@ impl NilsAgent {
 
     pub fn mode(&self) -> ApprovalMode {
         self.mode
+    }
+
+    pub fn broker(&self) -> &Arc<NilsBroker> {
+        &self.broker
     }
 
     pub fn provider_name(&self) -> &str {

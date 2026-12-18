@@ -16,18 +16,36 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+pub mod broker_approval;
 pub mod daemon;
 pub mod ws;
+
+pub use broker_approval::BrokerRouter;
 
 #[derive(Clone, Default)]
 pub struct SessionRegistry {
     inner: Arc<Mutex<HashMap<String, CancellationToken>>>,
     permissions: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    /// The outbound channel of the connection most recently attached to a
+    /// session, so broker approvals can be routed to its interactive client
+    /// (D21).
+    channels: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
 }
 
 impl SessionRegistry {
     pub fn insert(&self, session_id: impl Into<String>, token: CancellationToken) {
         self.inner.lock().unwrap().insert(session_id.into(), token);
+    }
+
+    /// Records the outbound channel of the connection attached to a session.
+    pub fn insert_channel(&self, session_id: impl Into<String>, tx: mpsc::UnboundedSender<Value>) {
+        self.channels.lock().unwrap().insert(session_id.into(), tx);
+    }
+
+    /// The outbound channel of the session's attached connection, when one
+    /// is recorded.
+    pub fn channel(&self, session_id: &str) -> Option<mpsc::UnboundedSender<Value>> {
+        self.channels.lock().unwrap().get(session_id).cloned()
     }
 
     pub fn cancel(&self, session_id: &str) {
@@ -40,7 +58,7 @@ impl SessionRegistry {
         self.inner.lock().unwrap().remove(session_id);
     }
 
-    fn register_permission(&self, request_id: &str) -> oneshot::Receiver<Value> {
+    pub(crate) fn register_permission(&self, request_id: &str) -> oneshot::Receiver<Value> {
         let (tx, rx) = oneshot::channel();
         self.permissions
             .lock()
@@ -49,7 +67,7 @@ impl SessionRegistry {
         rx
     }
 
-    fn resolve_permission(&self, request_id: &str, value: Value) -> bool {
+    pub(crate) fn resolve_permission(&self, request_id: &str, value: Value) -> bool {
         if let Some(tx) = self.permissions.lock().unwrap().remove(request_id) {
             let _ = tx.send(value);
             true
@@ -95,7 +113,12 @@ pub async fn serve_stdio(agent: Arc<NilsAgent>) -> Result<()> {
     });
 
     let registry = SessionRegistry::default();
-    serve_peer(Arc::clone(&agent), &mut incoming_rx, tx, registry).await?;
+    // Inject the real approval channel (0005 section 4.6): the stdio peer
+    // builds it at startup and pushes broker approval questions back to
+    // this connection (D21).
+    let broker = Arc::new(BrokerRouter::new(registry.clone()));
+    agent.broker().set_approval(broker.clone());
+    serve_peer(Arc::clone(&agent), &mut incoming_rx, tx, registry, broker).await?;
     reader.abort();
     let _ = writer.await;
     Ok(())
@@ -106,7 +129,14 @@ pub async fn serve_peer(
     incoming: &mut mpsc::UnboundedReceiver<Value>,
     tx: mpsc::UnboundedSender<Value>,
     sessions: SessionRegistry,
+    broker: Arc<BrokerRouter>,
 ) -> Result<()> {
+    // The per-connection caller id: broker approval questions for calls made
+    // on this connection are pushed back to it (D21, 0005 section 4.3). The
+    // nils/tool/* methods do not require initialize (additive, consistent
+    // with the existing nils/* extensions).
+    let caller_id = format!("peer-{}", uuid::Uuid::new_v4());
+    broker.register_caller(&caller_id, tx.clone());
     while let Some(message) = incoming.recv().await {
         let id = message.get("id").cloned();
         let method = message
@@ -148,6 +178,7 @@ pub async fn serve_peer(
                 match agent.create_session(cwd, None) {
                     Ok(session) => {
                         sessions.insert(session.id.clone(), CancellationToken::new());
+                        sessions.insert_channel(session.id.clone(), tx.clone());
                         reply(&tx, id, json!({ "sessionId": session.id }));
                     }
                     Err(error) => error_reply(&tx, id, -32000, error.to_string()),
@@ -162,6 +193,7 @@ pub async fn serve_peer(
                             continue;
                         }
                         sessions.insert(session_id.to_string(), CancellationToken::new());
+                        sessions.insert_channel(session_id.to_string(), tx.clone());
                         reply(&tx, id, json!({ "sessionId": session_id }));
                     }
                     None => error_reply(&tx, id, -32602, "missing sessionId".to_string()),
@@ -176,6 +208,7 @@ pub async fn serve_peer(
                 let text = prompt_text(&params);
                 let token = CancellationToken::new();
                 sessions.insert(session_id.clone(), token.clone());
+                sessions.insert_channel(session_id.clone(), tx.clone());
                 let tx = tx.clone();
                 let agent = Arc::clone(&agent);
                 let registry = sessions.clone();
@@ -249,10 +282,79 @@ pub async fn serve_peer(
                     ),
                 );
             }
+            "nils/tool/list" => {
+                reply(&tx, id, json!({ "tools": builtin_tool_list() }));
+            }
+            "nils/tool/call" => {
+                let tool = params
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if tool.is_empty() {
+                    error_reply(&tx, id, -32602, "missing tool".to_string());
+                    continue;
+                }
+                let request = nils_core::broker::BrokerRequest {
+                    tool: tool.to_string(),
+                    args: params.get("args").cloned().unwrap_or_else(|| json!({})),
+                    session: params
+                        .get("session")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    workspace: params
+                        .get("workspace")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                    depth: params.get("depth").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    tty: params.get("tty").and_then(Value::as_bool).unwrap_or(false),
+                    cwd: params.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+                    pid: params
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .map(|value| value as u32),
+                    ppid: params
+                        .get("ppid")
+                        .and_then(Value::as_u64)
+                        .map(|value| value as u32),
+                };
+                let caller = caller_id.clone();
+                let tx = tx.clone();
+                let agent = Arc::clone(&agent);
+                // The broker call runs on the peer (0005 section 4.1); the
+                // caller channel stays registered for the connection's
+                // lifetime so approval questions can return to it.
+                tokio::spawn(async move {
+                    let outcome = agent.broker().call(request, Some(caller)).await;
+                    reply(&tx, id, tool_outcome(&outcome));
+                });
+            }
+            "nils/tool/approval_response" => {
+                let request_id = params
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let decision = params
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("reject_once");
+                if request_id.is_empty() {
+                    error_reply(&tx, id, -32602, "missing request_id".to_string());
+                } else if !broker.resolve_caller_approval(request_id, decision) {
+                    error_reply(
+                        &tx,
+                        id,
+                        -32000,
+                        format!("no pending approval for {request_id}"),
+                    );
+                } else {
+                    reply(&tx, id, json!({}));
+                }
+            }
             "" => {}
             other => error_reply(&tx, id, -32601, format!("unsupported method {other}")),
         }
     }
+    broker.remove_caller(&caller_id);
     Ok(())
 }
 
@@ -333,6 +435,38 @@ fn ns_list_payload(mounts: &MountTable, mode: Mode) -> Value {
         "generation": mounts.generation(),
         "mode": mode.as_str(),
     })
+}
+
+/// The nils/tool/list payload: the nine builtin tools with their tier and
+/// source. Increment 3 appends discovered CLI tools with source "cli".
+fn builtin_tool_list() -> Vec<Value> {
+    use nils_core::approval::{ToolTier, classify};
+    nils_core::broker::BUILTIN_TOOLS
+        .iter()
+        .map(|name| {
+            let tier = match classify(name) {
+                Some(ToolTier::Read) => "read",
+                Some(ToolTier::Write) => "write",
+                Some(ToolTier::Exec) => "exec",
+                // Unreachable for the builtin list: every name classifies.
+                None => "read",
+            };
+            json!({ "name": name, "tier": tier, "source": "builtin" })
+        })
+        .collect()
+}
+
+/// The nils/tool/call result payload.
+fn tool_outcome(outcome: &nils_core::broker::BrokerOutcome) -> Value {
+    let mut payload = json!({
+        "status": outcome.status,
+        "content": outcome.content,
+        "decision": outcome.decision,
+    });
+    if let Some(seq) = outcome.audit_seq {
+        payload["audit_seq"] = json!(seq);
+    }
+    payload
 }
 
 fn error_reply(tx: &mpsc::UnboundedSender<Value>, id: Option<Value>, code: i64, message: String) {
@@ -486,7 +620,7 @@ async fn request_permission(
     }
 }
 
-fn permission_from(value: &Value) -> Permission {
+pub(crate) fn permission_from(value: &Value) -> Permission {
     let option = value
         .pointer("/result/outcome/optionId")
         .or_else(|| value.pointer("/result/optionId"))
@@ -670,9 +804,12 @@ mod tests {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
-        let peer = tokio::spawn(async move {
-            serve_peer(agent, &mut incoming_rx, tx, SessionRegistry::default()).await
-        });
+        let sessions = SessionRegistry::default();
+        let broker = Arc::new(BrokerRouter::new(sessions.clone()));
+        let peer =
+            tokio::spawn(
+                async move { serve_peer(agent, &mut incoming_rx, tx, sessions, broker).await },
+            );
         incoming_tx
             .send(json!({
                 "jsonrpc": "2.0",
@@ -710,5 +847,38 @@ mod tests {
                 .and_then(Value::as_str),
             Some("rw")
         );
+    }
+
+    /// The stdio peer drives the same serve_peer loop as the WS daemon, so
+    /// nils/tool/list dispatches identically there (0005 4.1).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_list_rpc_returns_builtin_tools_over_serve_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(mock_agent(dir.path().join("state")));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+        let sessions = SessionRegistry::default();
+        let broker = Arc::new(BrokerRouter::new(sessions.clone()));
+        let peer =
+            tokio::spawn(
+                async move { serve_peer(agent, &mut incoming_rx, tx, sessions, broker).await },
+            );
+        incoming_tx
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "nils/tool/list",
+                "params": {}
+            }))
+            .unwrap();
+        drop(incoming_tx);
+        peer.await.unwrap().unwrap();
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response["id"], json!(8));
+        let tools = response["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 9, "{response}");
+        assert_eq!(tools[0]["name"], json!("read"));
+        assert_eq!(tools[0]["tier"], json!("read"));
+        assert_eq!(tools[0]["source"], json!("builtin"));
     }
 }

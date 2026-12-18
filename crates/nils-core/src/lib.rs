@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod approval;
+pub mod broker;
 pub mod config;
 pub mod effect;
 pub mod estimator;
@@ -16,6 +17,10 @@ pub mod store;
 pub mod tools;
 
 pub use agent::{NilsAgent, TurnResult};
+pub use broker::{
+    ApprovalRequest, BUILTIN_TOOLS, BrokerApproval, BrokerOutcome, BrokerRequest, NilsBroker,
+    NoApprovalChannel,
+};
 pub use config::{
     ApprovalAction, ApprovalConfig, ApprovalDecision, ApprovalMatrix, ApprovalMode, ApprovalTier,
     ApprovalTiers, NilsConfig,
