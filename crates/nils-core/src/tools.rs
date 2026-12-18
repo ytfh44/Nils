@@ -154,27 +154,26 @@ fn text_arg(args: &JsonObject, name: &str) -> Result<String, ErrorData> {
         .ok_or_else(|| ErrorData::invalid_params(format!("missing string argument {name}"), None))
 }
 
-fn vfs_path(raw: &str) -> Result<String, ErrorData> {
+fn vfs_path(session: &NilsSession, raw: &str) -> Result<String, ErrorData> {
     let raw = raw.trim();
     if raw.is_empty() || raw == "." {
         return Ok("/work".to_string());
     }
     if raw.starts_with('/') {
-        if raw == "/work"
-            || raw.starts_with("/work/")
-            || raw == "/mem"
-            || raw.starts_with("/mem/")
-            || raw == "/res"
-            || raw.starts_with("/res/")
-            || raw == "/help"
-            || raw.starts_with("/help/")
-        {
-            return Ok(raw.to_string());
+        let mount_points = session.mounts.mount_points();
+        let known = mount_points
+            .iter()
+            .any(|point| raw == point || raw.starts_with(&format!("{}/", point)));
+        if !known {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "unknown mount: {raw}; use one of {}",
+                    mount_points.join(", ")
+                ),
+                None,
+            ));
         }
-        return Err(ErrorData::invalid_params(
-            format!("unknown mount: {raw}; use /work, /mem, /res, or /help"),
-            None,
-        ));
+        return Ok(raw.to_string());
     }
     Ok(format!("/work/{}", raw.trim_start_matches("./")))
 }
@@ -184,7 +183,7 @@ fn vfs_error(error: nils_vfs::VfsError) -> ErrorData {
 }
 
 async fn read(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
-    let path = vfs_path(&text_arg(args, "path")?)?;
+    let path = vfs_path(session, &text_arg(args, "path")?)?;
     let result = session.mounts.read(&path).await.map_err(vfs_error)?;
     if result.bytes.len() > 1024 * 1024 {
         return Err(ErrorData::invalid_params(
@@ -210,8 +209,14 @@ async fn read(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorD
 }
 
 async fn write(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
-    let path = vfs_path(&text_arg(args, "path")?)?;
+    let path = vfs_path(session, &text_arg(args, "path")?)?;
     let content = text_arg(args, "content")?;
+    let spec = session.mounts.spec(&path);
+    if !spec.is_read_write() {
+        return Err(vfs_error(nils_vfs::VfsError::ReadOnly {
+            path: path.clone(),
+        }));
+    }
     let result = session
         .mounts
         .write(&path, content.as_bytes())
@@ -222,7 +227,7 @@ async fn write(session: &NilsSession, args: &JsonObject) -> Result<String, Error
 
 async fn ls(session: &NilsSession, args: &JsonObject) -> Result<String, ErrorData> {
     let raw = args.get("path").and_then(Value::as_str).unwrap_or("/work");
-    let path = vfs_path(raw)?;
+    let path = vfs_path(session, raw)?;
     let mut names: Vec<String> = session
         .mounts
         .list_path(&path)
