@@ -16,6 +16,24 @@ use crate::{EntryKind, MountTable, Spec, Stat, VfsError};
 const TTL: Duration = Duration::from_secs(0);
 const ROOT_INO: u64 = 1;
 
+/// Map a [`VfsError`] to the POSIX errno reported back to the kernel.
+///
+/// The mapping is intentionally explicit so a mount never leaks Rust-level
+/// detail: read-only violations surface as `EROFS`, missing paths as `ENOENT`,
+/// wrong file types as `ENOTDIR`, sandbox escapes as `EACCES`, unknown URI
+/// schemes as `EINVAL`, and everything else (currently [`VfsError::Io`] and
+/// any future variants) as the generic `EIO`.
+fn errno(error: &VfsError) -> Errno {
+    match error {
+        VfsError::ReadOnly { .. } => Errno::EROFS,
+        VfsError::NotFound { .. } => Errno::ENOENT,
+        VfsError::NotDirectory { .. } => Errno::ENOTDIR,
+        VfsError::Escape { .. } => Errno::EACCES,
+        VfsError::UnknownScheme { .. } => Errno::EINVAL,
+        _ => Errno::EIO,
+    }
+}
+
 struct Buffer {
     path: String,
     data: Vec<u8>,
@@ -193,6 +211,9 @@ impl Filesystem for NilsFs {
                 let ino = self.ino(&child);
                 reply.entry(&TTL, &self.attr(req, ino, &stat, &child), Generation(0));
             }
+            // Keep lookup misses as ENOENT: providers may surface a missing
+            // backing path as `VfsError::Io`, and the kernel relies on ENOENT
+            // here to continue with O_CREAT rather than failing the open.
             Err(_) => reply.error(Errno::ENOENT),
         }
     }
@@ -236,8 +257,8 @@ impl Filesystem for NilsFs {
                 Ok(listed) => {
                     entries.extend(listed.into_iter().map(|entry| (entry.name, entry.kind)))
                 }
-                Err(_) => {
-                    reply.error(Errno::EIO);
+                Err(error) => {
+                    reply.error(errno(&error));
                     return;
                 }
             }
@@ -308,7 +329,7 @@ impl Filesystem for NilsFs {
                     reply.data(&result.bytes[start..end]);
                 }
             }
-            Err(_) => reply.error(Errno::EIO),
+            Err(error) => reply.error(errno(&error)),
         }
     }
 
@@ -360,7 +381,7 @@ impl Filesystem for NilsFs {
         bytes[start..start + data.len()].copy_from_slice(data);
         match self.runtime.block_on(self.table.write(&path, &bytes)) {
             Ok(_) => reply.written(data.len() as u32),
-            Err(_) => reply.error(Errno::EIO),
+            Err(error) => reply.error(errno(&error)),
         }
     }
 
@@ -381,7 +402,7 @@ impl Filesystem for NilsFs {
                 .block_on(self.table.write(&buffer.path, &buffer.data))
             {
                 Ok(_) => reply.ok(),
-                Err(_) => reply.error(Errno::EIO),
+                Err(error) => reply.error(errno(&error)),
             }
         } else {
             reply.ok();
@@ -474,8 +495,7 @@ impl Filesystem for NilsFs {
                 };
                 reply.entry(&TTL, &self.attr(req, ino, &stat, &child), Generation(0));
             }
-            Err(VfsError::ReadOnly { .. }) => reply.error(Errno::EROFS),
-            Err(_) => reply.error(Errno::EIO),
+            Err(error) => reply.error(errno(&error)),
         }
     }
 
@@ -510,8 +530,7 @@ impl Filesystem for NilsFs {
         let to = Self::join(&to_parent, &newname.to_string_lossy());
         match self.runtime.block_on(self.table.rename(&from, &to)) {
             Ok(()) => reply.ok(),
-            Err(VfsError::ReadOnly { .. }) => reply.error(Errno::EROFS),
-            Err(_) => reply.error(Errno::EIO),
+            Err(error) => reply.error(errno(&error)),
         }
     }
 }
@@ -525,8 +544,7 @@ impl NilsFs {
         let child = Self::join(&parent_path, &name.to_string_lossy());
         match self.runtime.block_on(self.table.remove(&child)) {
             Ok(()) => reply.ok(),
-            Err(VfsError::ReadOnly { .. }) => reply.error(Errno::EROFS),
-            Err(_) => reply.error(Errno::EIO),
+            Err(error) => reply.error(errno(&error)),
         }
     }
 }
