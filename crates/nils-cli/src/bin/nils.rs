@@ -204,6 +204,16 @@ async fn run(
             other => anyhow::bail!("unknown mode {other}"),
         };
     }
+    // The /proc/exec launch policy (D24): daemonless `nils run` builds
+    // sessions in-process, so the policy is installed here with the same
+    // config the agent uses. The broker's approval channel stays closed
+    // in this path (NoApprovalChannel), so an Ask launch denies with a
+    // next-step (D21's last resort). First init wins.
+    nils_core::exec::init_exec_policy(
+        config.approval.mode,
+        config.approval.matrix.clone(),
+        Arc::new(nils_core::NoApprovalChannel),
+    );
     let workspace = workspace.unwrap_or(std::env::current_dir()?);
     let agent = NilsAgent::from_config(&config, None, None)?;
     let session = agent.create_session(workspace, Some(prompt.chars().take(80).collect()))?;

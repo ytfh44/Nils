@@ -118,6 +118,10 @@ pub async fn serve_stdio(agent: Arc<NilsAgent>) -> Result<()> {
     // this connection (D21).
     let broker = Arc::new(BrokerRouter::new(registry.clone()));
     agent.broker().set_approval(broker.clone());
+    // The /proc/exec launch policy (D24): the SAME router Arc the broker
+    // uses (single source of truth), installed at the same injection
+    // point. First init wins.
+    nils_core::exec::init_exec_policy(agent.mode(), agent.matrix().clone(), broker.clone());
     serve_peer(Arc::clone(&agent), &mut incoming_rx, tx, registry, broker).await?;
     reader.abort();
     let _ = writer.await;

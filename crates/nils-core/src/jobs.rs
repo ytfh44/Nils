@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use std::collections::VecDeque;
+
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -201,6 +203,10 @@ pub enum JobError {
 /// Alias.
 pub type JobRegistryError = JobError;
 
+/// The launch-history bound (D24): the `/proc/exec` read renders the
+/// most recent launches, so the registry keeps only the newest records.
+const LAUNCH_HISTORY_CAPACITY: usize = 100;
+
 /// A spawn request with an explicit working directory and environment
 /// (D25).
 ///
@@ -237,6 +243,11 @@ struct Inner {
     jobs: HashMap<JobId, Arc<Job>>,
     next: u64,
     capacity: usize,
+    /// Launch history for the `/proc/exec` read (D24): one record per
+    /// spawn, oldest first, bounded to [`LAUNCH_HISTORY_CAPACITY`]. The
+    /// reaper task keeps each record's status in sync before the job's
+    /// final status becomes observable.
+    launches: VecDeque<nils_vfs::proc::LaunchRecord>,
 }
 
 pub struct Job {
@@ -248,6 +259,9 @@ pub struct Job {
     child: Arc<Mutex<Option<tokio::process::Child>>>,
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
     cancelled: Arc<AtomicBool>,
+    /// Set by [`JobRegistry::timeout`]: the reaper finalizes the job as
+    /// [`JobStatus::TimedOut`] instead of `Cancelled`/`Failed`.
+    timed_out: Arc<AtomicBool>,
 }
 
 impl Job {
@@ -308,6 +322,7 @@ impl JobRegistry {
                 jobs: HashMap::new(),
                 next: 1,
                 capacity: capacity.max(1),
+                launches: VecDeque::new(),
             })),
         }
     }
@@ -362,6 +377,39 @@ impl JobRegistry {
         self.spawn_command_inner(cmd, spec.command).await
     }
 
+    /// Spawns a direct-exec child (the `/proc/exec` argv form, D24):
+    /// `argv[0]` is the program and the rest are its arguments, and no
+    /// shell interprets them. cwd/env/sandbox follow [`JobRegistry::spawn_with`]
+    /// exactly and the child registers the same way, so
+    /// `/proc/<id>/{status,stdout,stderr,kill}` work unchanged.
+    pub async fn spawn_argv(
+        &self,
+        argv: &[String],
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        sandbox: Option<SandboxPolicy>,
+    ) -> Result<JobId, JobError> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(JobError::Spawn("argv is empty".to_string()));
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        if let Some(cwd) = &cwd {
+            cmd.current_dir(cwd);
+        }
+        if !env.is_empty() {
+            cmd.env_clear();
+            cmd.envs(env.iter().cloned());
+        }
+        if let Some(policy) = &sandbox
+            && let Some(runtime) = nils_sandbox::SandboxRuntime::get()
+        {
+            nils_sandbox::apply_sandbox(&mut cmd, policy, runtime)
+                .map_err(|error| JobError::Spawn(format!("sandbox: {error}")))?;
+        }
+        self.spawn_command_inner(cmd, argv.join(" ")).await
+    }
+
     pub async fn spawn_command<I>(
         &self,
         program: impl AsRef<str>,
@@ -401,16 +449,35 @@ impl JobRegistry {
             id
         };
 
+        // Launch history (D24): record before the reaper task starts so
+        // the task's final-status update always finds the record.
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.launches.push_back(nils_vfs::proc::LaunchRecord {
+                id: id.to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                command: desc.clone(),
+                status: JobStatus::Running.as_str().to_string(),
+            });
+            while inner.launches.len() > LAUNCH_HISTORY_CAPACITY {
+                inner.launches.pop_front();
+            }
+        }
+
         let status = Arc::new(Mutex::new(JobStatus::Running));
         let stdout_ring = Arc::new(Mutex::new(RingBuffer::new(capacity)));
         let stderr_ring = Arc::new(Mutex::new(RingBuffer::new(capacity)));
         let cancelled = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
 
         let status_t = status.clone();
         let stdout_t = stdout_ring.clone();
         let stderr_t = stderr_ring.clone();
         let child_t = child.clone();
         let cancelled_t = cancelled.clone();
+        let timed_out_t = timed_out.clone();
+        let inner_t = self.inner.clone();
+        let id_str = id.to_string();
 
         let task = tokio::spawn(async move {
             async fn read_stream(
@@ -446,27 +513,32 @@ impl JobRegistry {
                 }
             };
 
-            if cancelled_t.load(Ordering::SeqCst) {
-                *status_t.lock().unwrap() = JobStatus::Cancelled;
-                return;
-            }
-            match exit_status {
-                Some(s) if s.success() => {
-                    *status_t.lock().unwrap() = JobStatus::Completed {
+            // A timeout wins over cancellation and over the exit status
+            // (the [`JobRegistry::timeout`] watchdog set the flag before
+            // killing the child).
+            let final_status = if timed_out_t.load(Ordering::SeqCst) {
+                JobStatus::TimedOut
+            } else if cancelled_t.load(Ordering::SeqCst) {
+                JobStatus::Cancelled
+            } else {
+                match exit_status {
+                    Some(s) if s.success() => JobStatus::Completed {
                         code: s.code().unwrap_or(0),
-                    };
+                    },
+                    Some(s) => JobStatus::Failed { code: s.code() },
+                    None => JobStatus::Failed { code: None },
                 }
-                Some(s) => {
-                    *status_t.lock().unwrap() = JobStatus::Failed { code: s.code() };
-                }
-                None => {
-                    if cancelled_t.load(Ordering::SeqCst) {
-                        *status_t.lock().unwrap() = JobStatus::Cancelled;
-                    } else {
-                        *status_t.lock().unwrap() = JobStatus::Failed { code: None };
-                    }
+            };
+            // The launch record follows the job's final status before it
+            // becomes observable through /proc (D24 history).
+            {
+                let final_status_str = final_status.as_str().to_string();
+                let mut inner = inner_t.lock().unwrap();
+                if let Some(record) = inner.launches.iter_mut().find(|record| record.id == id_str) {
+                    record.status = final_status_str;
                 }
             }
+            *status_t.lock().unwrap() = final_status;
         });
 
         let task_handle = Arc::new(Mutex::new(Some(task)));
@@ -480,6 +552,7 @@ impl JobRegistry {
             child,
             task: task_handle,
             cancelled,
+            timed_out,
         });
 
         self.inner.lock().unwrap().jobs.insert(id, job);
@@ -528,7 +601,47 @@ impl JobRegistry {
             }
         }
         *job.status.lock().unwrap() = JobStatus::Cancelled;
+        // The reaper task may be aborted above, so the launch record
+        // follows the status here too (D24 history).
+        self.sync_launch_record(id, JobStatus::Cancelled);
         Ok(())
+    }
+
+    /// Cancels the job and records [`JobStatus::TimedOut`] (the
+    /// `/proc/exec` launch timeout, D24): the child is killed and the
+    /// reaper task finalizes as timed out rather than cancelled. A job
+    /// that already finished is left alone, so the watchdog never races
+    /// a natural completion.
+    pub fn timeout(&self, id: JobId) -> Result<(), JobError> {
+        let job = self.get(id)?;
+        if job.status().is_finished() {
+            return Ok(());
+        }
+        job.timed_out.store(true, Ordering::SeqCst);
+        {
+            let mut guard = job.child.lock().unwrap();
+            if let Some(child) = guard.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+        *job.status.lock().unwrap() = JobStatus::TimedOut;
+        // The record follows the status immediately: a reader of the
+        // /proc/exec history must not observe "running" behind a job
+        // that is already timed out (D24).
+        self.sync_launch_record(id, JobStatus::TimedOut);
+        Ok(())
+    }
+
+    /// Syncs the launch-history record of `id` to `status` (D24). The
+    /// reaper task calls this too before the job's final status becomes
+    /// observable, so the history never trails the status it renders.
+    fn sync_launch_record(&self, id: JobId, status: JobStatus) {
+        let id_str = id.to_string();
+        let status_str = status.as_str().to_string();
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(record) = inner.launches.iter_mut().find(|record| record.id == id_str) {
+            record.status = status_str;
+        }
     }
 
     pub fn kill(&self, id: JobId) -> Result<(), JobError> {
@@ -638,6 +751,18 @@ impl nils_vfs::proc::Jobs for JobRegistry {
             return false;
         };
         JobRegistry::cancel(self, id).is_ok()
+    }
+
+    fn launch_history(&self) -> Vec<nils_vfs::proc::LaunchRecord> {
+        // Stored oldest first; the /proc/exec read renders newest first.
+        self.inner
+            .lock()
+            .unwrap()
+            .launches
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
     }
 }
 
@@ -793,5 +918,79 @@ mod tests {
             <JobRegistry as nils_vfs::proc::Jobs>::status(&reg, &raw).as_deref(),
             Some("cancelled")
         );
+    }
+
+    #[tokio::test]
+    async fn launch_history_is_newest_first_with_final_status() {
+        let reg = JobRegistry::new();
+        let done = reg.spawn("echo done").await.unwrap();
+        reg.wait(done).await.unwrap();
+        let running = reg.spawn("sleep 5").await.unwrap();
+        let history = <JobRegistry as nils_vfs::proc::Jobs>::launch_history(&reg);
+        assert_eq!(history.len(), 2);
+        // Newest first: the running job leads, the completed one follows.
+        assert_eq!(history[0].id, running.to_string());
+        assert_eq!(history[0].status, "running");
+        assert_eq!(history[1].id, done.to_string());
+        // wait() observes the final status, and the record is synced
+        // before it becomes observable, so the history is already final.
+        assert_eq!(history[1].status, "completed");
+        assert!(!history[0].created_at.is_empty());
+        assert!(history[0].command.contains("sleep 5"));
+        reg.cancel(running).unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_marks_the_job_timed_out() {
+        let reg = JobRegistry::new();
+        let id = reg.spawn("sleep 30").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        reg.timeout(id).unwrap();
+        let status = reg.wait(id).await.unwrap();
+        assert!(status.is_timed_out(), "{status:?}");
+        let history = <JobRegistry as nils_vfs::proc::Jobs>::launch_history(&reg);
+        assert_eq!(history[0].status, "timed_out");
+        // A finished job is left alone: the watchdog never races a
+        // natural completion.
+        let done = reg.spawn("true").await.unwrap();
+        reg.wait(done).await.unwrap();
+        reg.timeout(done).unwrap();
+        let status = reg.status(done).unwrap();
+        assert!(status.is_completed(), "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn spawn_argv_executes_without_a_shell() {
+        let reg = JobRegistry::new();
+        // Shell metacharacters are data, not syntax: `sh -c 'echo a;b'`
+        // would run `echo a` and then fail on `b`; direct exec echoes
+        // `a;b` verbatim.
+        let id = reg
+            .spawn_argv(
+                &["echo".to_string(), "a;b".to_string()],
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        reg.wait(id).await.unwrap();
+        assert_eq!(reg.stdout(id).unwrap().trim(), "a;b");
+        // The job registers like any other: the /proc leaves resolve.
+        assert_eq!(
+            <JobRegistry as nils_vfs::proc::Jobs>::command(&reg, &id.to_string()).as_deref(),
+            Some("echo a;b")
+        );
+        let history = <JobRegistry as nils_vfs::proc::Jobs>::launch_history(&reg);
+        assert_eq!(history[0].command, "echo a;b");
+    }
+
+    #[tokio::test]
+    async fn spawn_argv_rejects_an_empty_argv() {
+        let reg = JobRegistry::new();
+        assert!(matches!(
+            reg.spawn_argv(&[], None, Vec::new(), None).await,
+            Err(JobError::Spawn(_))
+        ));
     }
 }

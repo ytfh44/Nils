@@ -136,6 +136,13 @@ pub enum VfsError {
     NotFound { path: String },
     #[error("not a directory: {path}")]
     NotDirectory { path: String },
+    /// A payload or argument was well-formed at the type level but not at
+    /// the value level (for example a malformed `/proc/exec` launch
+    /// spec). The message carries the detail and, at the tool layer, the
+    /// next step (0002 rule 7); the FUSE layer maps it to EINVAL because
+    /// the kernel has no message channel.
+    #[error("invalid input for {path}: {message}")]
+    InvalidInput { path: String, message: String },
     #[error("io error: {0}")]
     Io(String),
 }
@@ -792,12 +799,34 @@ impl MountTable {
     /// Mounts a job registry at `/proc` using the device specification.
     ///
     /// Attaching again is a no-op so a re-used mount table keeps the jobs
-    /// injected by its first session.
+    /// injected by its first session. Without a launcher the `/proc/exec`
+    /// leaf is absent and `/proc` behaves exactly as before (D24).
     pub fn attach_jobs(&self, jobs: Arc<dyn proc::Jobs>) {
+        self.attach_jobs_inner(jobs, None);
+    }
+
+    /// Mounts a job registry at `/proc` together with the `/proc/exec`
+    /// launch verb (D24): write on the `exec` leaf launches through the
+    /// [`proc::ExecLauncher`], read reports the launch history.
+    ///
+    /// Attaching again is a no-op, like [`MountTable::attach_jobs`].
+    pub fn attach_jobs_with_launcher(
+        &self,
+        jobs: Arc<dyn proc::Jobs>,
+        launcher: Arc<dyn proc::ExecLauncher>,
+    ) {
+        self.attach_jobs_inner(jobs, Some(launcher));
+    }
+
+    fn attach_jobs_inner(
+        &self,
+        jobs: Arc<dyn proc::Jobs>,
+        launcher: Option<Arc<dyn proc::ExecLauncher>>,
+    ) {
         if self.is_mount_point("/proc") {
             return;
         }
-        let provider: Arc<dyn Provider> = Arc::new(proc::ProcProvider::new(jobs));
+        let provider: Arc<dyn Provider> = Arc::new(proc::ProcProvider::new(jobs, launcher));
         let spec = provider.spec();
         self.add("/proc", provider, spec);
     }
@@ -1551,5 +1580,53 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A launcher that only records what it was asked to launch.
+    struct RecordingLauncher {
+        requests: std::sync::Mutex<Vec<proc::ExecRequest>>,
+    }
+
+    #[async_trait]
+    impl proc::ExecLauncher for RecordingLauncher {
+        async fn launch(&self, req: proc::ExecRequest) -> Result<String, VfsError> {
+            self.requests.lock().unwrap().push(req);
+            Ok("job-9".to_string())
+        }
+    }
+
+    /// With a launcher attached the `/proc` root gains the `exec` leaf
+    /// (D24): a valid write reaches the launcher and returns the byte
+    /// count, a malformed write is `InvalidInput`, and the leaf is absent
+    /// without a launcher (the test above asserts the unchanged listing).
+    #[tokio::test]
+    async fn attach_jobs_with_launcher_mounts_exec_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = MountTable::new(dir.path()).unwrap();
+        let launcher = Arc::new(RecordingLauncher {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        table.attach_jobs_with_launcher(Arc::new(EmptyJobs), launcher.clone());
+        let listed = table.list_path("/proc").await.unwrap();
+        assert_eq!(
+            listed.iter().filter(|entry| entry.name == "exec").count(),
+            1,
+            "the exec leaf is listed"
+        );
+        let payload = br#"{"command": "true"}"#;
+        let result = table.write("/proc/exec", payload).await.unwrap();
+        assert_eq!(result.bytes, payload.len());
+        {
+            let requests = launcher.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].command.as_deref(), Some("true"));
+            assert!(requests[0].argv.is_none());
+            assert!(requests[0].session.is_none());
+        }
+        // Malformed JSON is InvalidInput (EINVAL at the FUSE layer, the
+        // message carries the next step at the tool layer).
+        let error = table.write("/proc/exec", b"{").await.unwrap_err();
+        assert!(matches!(error, VfsError::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("next:"), "{error}");
     }
 }

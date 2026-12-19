@@ -7,6 +7,7 @@ pub mod cli_registry;
 pub mod config;
 pub mod effect;
 pub mod estimator;
+pub mod exec;
 pub mod jobs;
 pub mod machine;
 pub mod namespace;
@@ -27,6 +28,7 @@ pub use config::{
     ApprovalAction, ApprovalConfig, ApprovalDecision, ApprovalMatrix, ApprovalMode, ApprovalTier,
     ApprovalTiers, NilsConfig,
 };
+pub use exec::{BrokerExecLauncher, ExecPolicy, SessionSandboxCtx, exec_policy, init_exec_policy};
 pub use jobs::{Job, JobError, JobId, JobRegistry, JobStatus, RingBuffer};
 pub use selector::{Selector, SelectorError, parse_selector};
 pub use session::NilsSession;

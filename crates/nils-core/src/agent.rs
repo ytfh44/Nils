@@ -108,6 +108,12 @@ impl NilsAgent {
         self.mode
     }
 
+    /// The approval matrix the agent's broker (and the /proc/exec launch
+    /// policy, D24) consults.
+    pub fn matrix(&self) -> &ApprovalMatrix {
+        &self.matrix
+    }
+
     pub fn broker(&self) -> &Arc<NilsBroker> {
         &self.broker
     }

@@ -33,6 +33,10 @@ pub async fn serve_ws(
     // approval questions to the connection that made each call (D21).
     let broker = Arc::new(BrokerRouter::new(sessions.clone()));
     agent.broker().set_approval(broker.clone());
+    // The /proc/exec launch policy (D24): the SAME router Arc the broker
+    // uses (single source of truth), installed at the same injection
+    // point. First init wins.
+    nils_core::exec::init_exec_policy(agent.mode(), agent.matrix().clone(), broker.clone());
     let state = AppState {
         agent,
         token,

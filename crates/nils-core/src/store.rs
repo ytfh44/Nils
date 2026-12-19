@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 use crate::config::ApprovalMode;
 use crate::effect::NilsEffect;
+use crate::exec::{BrokerExecLauncher, SessionSandboxCtx};
+use crate::jobs::JobRegistry;
 use crate::namespace::{NamespaceRegistry, UnmountOutcome, mount_active};
 use crate::session::NilsSession;
 
@@ -189,7 +191,23 @@ impl NilsStore {
         let namespace = self
             .namespaces
             .ensure(&id, mounts.clone(), self.ns_root(&id));
-        let mut session = NilsSession::new(
+        // The /proc/exec launch verb (D24): the session owns the job
+        // registry and the launcher; the launcher reads the process-wide
+        // exec policy lazily at launch time (the approval router may be
+        // injected after session construction).
+        let jobs = Arc::new(JobRegistry::new());
+        let launcher = Arc::new(BrokerExecLauncher::new(
+            jobs.clone(),
+            SessionSandboxCtx {
+                session_id: id.clone(),
+                workspace: workspace.clone(),
+                mounts: mounts.clone(),
+                ns_mode: namespace.mode,
+                ns_root: namespace.ns_root.clone(),
+                mode,
+            },
+        ));
+        let mut session = NilsSession::new_with_launcher(
             id,
             workspace,
             mounts,
@@ -197,6 +215,8 @@ impl NilsStore {
             meta.model,
             mode,
             namespace,
+            jobs,
+            launcher,
         );
         session.title = title;
         Ok(session)
@@ -295,7 +315,21 @@ impl SessionLoader<NilsSession> for NilsStore {
         let namespace = self
             .namespaces
             .ensure(&meta.id, mounts.clone(), self.ns_root(&meta.id));
-        let mut session = NilsSession::new(
+        // The /proc/exec launch verb (D24), as in create: the launcher
+        // reads the process-wide exec policy lazily at launch time.
+        let jobs = Arc::new(JobRegistry::new());
+        let launcher = Arc::new(BrokerExecLauncher::new(
+            jobs.clone(),
+            SessionSandboxCtx {
+                session_id: meta.id.clone(),
+                workspace: meta.workspace.clone(),
+                mounts: mounts.clone(),
+                ns_mode: namespace.mode,
+                ns_root: namespace.ns_root.clone(),
+                mode: ApprovalMode::Ask,
+            },
+        ));
+        let mut session = NilsSession::new_with_launcher(
             meta.id,
             meta.workspace,
             mounts,
@@ -303,6 +337,8 @@ impl SessionLoader<NilsSession> for NilsStore {
             meta.model,
             ApprovalMode::Ask,
             namespace,
+            jobs,
+            launcher,
         );
         session.title = title;
         session.conversation = Some(Conversation::new_unvalidated(messages));

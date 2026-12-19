@@ -21,8 +21,11 @@ const ROOT_INO: u64 = 1;
 /// The mapping is intentionally explicit so a mount never leaks Rust-level
 /// detail: read-only violations surface as `EROFS`, missing paths as `ENOENT`,
 /// wrong file types as `ENOTDIR`, sandbox escapes as `EACCES`, unknown URI
-/// schemes as `EINVAL`, and everything else (currently [`VfsError::Io`] and
-/// any future variants) as the generic `EIO`.
+/// schemes as `EINVAL`, malformed payloads (`[`VfsError::InvalidInput`]`,
+/// for example a bad `/proc/exec` launch spec) also as `EINVAL` - the
+/// kernel has no message channel, so the next-step text lives at the tool
+/// layer - and everything else (currently [`VfsError::Io`] and any future
+/// variants) as the generic `EIO`.
 fn errno(error: &VfsError) -> Errno {
     match error {
         VfsError::ReadOnly { .. } => Errno::EROFS,
@@ -30,6 +33,7 @@ fn errno(error: &VfsError) -> Errno {
         VfsError::NotDirectory { .. } => Errno::ENOTDIR,
         VfsError::Escape { .. } => Errno::EACCES,
         VfsError::UnknownScheme { .. } => Errno::EINVAL,
+        VfsError::InvalidInput { .. } => Errno::EINVAL,
         _ => Errno::EIO,
     }
 }
@@ -714,6 +718,15 @@ mod tests {
     }
 
     #[test]
+    fn errno_invalid_input_is_einval() {
+        let error = VfsError::InvalidInput {
+            path: "exec".to_string(),
+            message: "malformed JSON; next: ...".to_string(),
+        };
+        assert_eq!(errno(&error), Errno::EINVAL);
+    }
+
+    #[test]
     fn errno_io_is_eio() {
         let error = VfsError::Io("disk on fire".to_string());
         assert_eq!(errno(&error), Errno::EIO);
@@ -839,7 +852,7 @@ mod tests {
         // same `ProcProvider` mounted under a read-only policy is blocked.
         table.add(
             "/jobs-ro",
-            Arc::new(crate::proc::ProcProvider::new(Arc::new(FakeJobs))),
+            Arc::new(crate::proc::ProcProvider::new(Arc::new(FakeJobs), None)),
             crate::Policy::ReadOnly,
         );
         assert!(!table.spec("/proc/job-1/kill").is_read_only());
@@ -909,6 +922,41 @@ mod tests {
 
     /// `FuseMount::unmount` consumes the handle and releases the kernel
     /// mount; the mountpoint survives as an empty directory.
+    /// A malformed `/proc/exec` payload surfaces as EINVAL through the
+    /// mount table: the kernel gets the errno only, while the tool layer
+    /// carries the next-step message (the split is deliberate - see the
+    /// `errno` docs).
+    #[tokio::test]
+    async fn proc_exec_malformed_write_is_einval() {
+        struct CountingLauncher(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl crate::proc::ExecLauncher for CountingLauncher {
+            async fn launch(
+                &self,
+                _req: crate::proc::ExecRequest,
+            ) -> Result<String, crate::VfsError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("job-9".to_string())
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let table = MountTable::new(workspace.path()).unwrap();
+        let launcher = Arc::new(CountingLauncher(std::sync::atomic::AtomicUsize::new(0)));
+        table.attach_jobs_with_launcher(Arc::new(FakeJobs), launcher.clone());
+        // Malformed JSON: EINVAL, and the launcher is never called.
+        let error = table.write("/proc/exec", b"nope").await.unwrap_err();
+        assert_eq!(errno(&error), Errno::EINVAL);
+        assert_eq!(launcher.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A valid payload reaches the launcher and writes succeed.
+        table
+            .write("/proc/exec", br#"{"command": "true"}"#)
+            .await
+            .unwrap();
+        assert_eq!(launcher.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn unmount_releases_the_mount() {
         if !std::path::Path::new("/dev/fuse").exists() {
