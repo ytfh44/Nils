@@ -20,6 +20,35 @@ use crate::jobs::JobRegistry;
 use crate::namespace::{NamespaceRegistry, UnmountOutcome, mount_active};
 use crate::session::NilsSession;
 
+/// Host-side sandbox injection for MCP stdio children (D22, 0005 section
+/// 5.5): an agent-spawned MCP server gets the same containment as the
+/// shell's children — workspace writable, system read-only, /tmp writable,
+/// per the [sandbox] network/extras config. The policy is derived once at
+/// mount-table build time; the runtime is read live so an uninitialized
+/// runtime means "no-op", never an error.
+struct McpSpawner {
+    policy: nils_sandbox::SandboxPolicy,
+}
+
+impl nils_vfs::SpawnSandbox for McpSpawner {
+    fn apply(&self, command: &mut tokio::process::Command) -> std::io::Result<()> {
+        let Some(runtime) = nils_sandbox::SandboxRuntime::get() else {
+            return Ok(());
+        };
+        nils_sandbox::apply_sandbox(command, &self.policy, runtime)
+    }
+}
+
+fn mcp_spawner(workspace: &Path) -> Option<Arc<dyn nils_vfs::SpawnSandbox>> {
+    let runtime = nils_sandbox::SandboxRuntime::get()?;
+    if !runtime.active() {
+        return None;
+    }
+    Some(Arc::new(McpSpawner {
+        policy: nils_sandbox::SandboxPolicy::for_workspace(workspace, runtime),
+    }))
+}
+
 const SESSION_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,9 +138,11 @@ impl NilsStore {
         if let Some(ctx) = self.contexts.lock().unwrap().get(id) {
             return Ok((ctx.mounts.clone(), ctx.jobs.clone()));
         }
-        let mounts = Arc::new(MountTable::new_with_mcp(
+        let mcp_sandbox = mcp_spawner(workspace);
+        let mounts = Arc::new(MountTable::new_with_mcp_sandboxed(
             workspace.to_path_buf(),
             self.mcp_servers.clone(),
+            mcp_sandbox,
         )?);
         let jobs = Arc::new(JobRegistry::new());
         self.contexts.lock().unwrap().insert(

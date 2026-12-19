@@ -114,7 +114,11 @@ mod tests {
 
     fn provider() -> ResProvider {
         let web = Arc::new(WebProvider::new().unwrap());
-        let mcp = Arc::new(McpProvider::new(Vec::new(), std::path::PathBuf::from(".")));
+        let mcp = Arc::new(McpProvider::new(
+            Vec::new(),
+            std::path::PathBuf::from("."),
+            None,
+        ));
         ResProvider::new(web, mcp)
     }
 

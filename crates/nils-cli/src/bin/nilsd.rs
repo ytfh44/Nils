@@ -8,12 +8,30 @@ use nils_core::{NilsAgent, NilsConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // The daemon logs to stderr, which the spawning shell redirects to
+    // nilsd.log (nils_acp::daemon::spawn). Default to info; override with
+    // RUST_LOG.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let config = NilsConfig::load(None)?;
     // Initialize the process-wide sandbox runtime before anything spawns
     // (D22, 0005 section 5.4): every agent-spawned child this daemon starts
     // is then contained; the daemon itself stays unsandboxed (it is the
     // enforcer, 0005 section 5.3).
     nils_sandbox::SandboxRuntime::try_init(&config.sandbox);
+    for (name, server) in &config.mcp.servers {
+        if server.unsandboxed {
+            tracing::warn!(
+                server = %name,
+                "MCP server runs UNSANDBOXED (unsandboxed = true in [mcp.servers])"
+            );
+        }
+    }
     // Discovered CLI tools (D23, 0005 section 6): register the
     // [cli.tools.*] entries and install the process-wide registry. Best-
     // effort: a failure warns and never blocks serving - the builtin

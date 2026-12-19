@@ -25,20 +25,49 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// The operator explicitly opted this server out of the spawn
+    /// sandbox (D22, 0005 section 5.5). Default: contained like every
+    /// other agent-spawned child.
+    #[serde(default)]
+    pub unsandboxed: bool,
+}
+
+/// Host-provided hook applying spawn-time containment to MCP stdio
+/// children (D22, 0005 section 5.5). The host (nils-core) builds it from
+/// the sandbox crate; nils-vfs stays agnostic of landlock specifics.
+/// An implementation returns Err to abort the spawn (fail closed).
+pub trait SpawnSandbox: Send + Sync {
+    fn apply(&self, command: &mut tokio::process::Command) -> std::io::Result<()>;
 }
 
 pub struct McpProvider {
     servers: HashMap<String, McpServerConfig>,
     working_dir: PathBuf,
     clients: tokio::sync::Mutex<HashMap<String, Arc<McpClient>>>,
+    sandbox: Option<Arc<dyn SpawnSandbox>>,
 }
 
 impl McpProvider {
-    pub fn new(servers: Vec<(String, McpServerConfig)>, working_dir: PathBuf) -> Self {
+    pub fn new(
+        servers: Vec<(String, McpServerConfig)>,
+        working_dir: PathBuf,
+        sandbox: Option<Arc<dyn SpawnSandbox>>,
+    ) -> Self {
         Self {
             servers: servers.into_iter().collect(),
             working_dir,
             clients: tokio::sync::Mutex::new(HashMap::new()),
+            sandbox,
+        }
+    }
+
+    /// The containment hook for a server, or None when it is opted out
+    /// (`unsandboxed = true`) or no hook was wired (tests, minimal hosts).
+    fn sandbox_for(&self, config: &McpServerConfig) -> Option<&Arc<dyn SpawnSandbox>> {
+        if config.unsandboxed {
+            None
+        } else {
+            self.sandbox.as_ref()
         }
     }
 
@@ -51,6 +80,20 @@ impl McpProvider {
         })?;
         let mut command = tokio::process::Command::new(&config.command);
         command.args(&config.args).envs(&config.env);
+        // D22 (0005 section 5.5): an MCP stdio child is an agent-spawned
+        // process like any other; contain it unless the operator opted
+        // this server out explicitly.
+        match self.sandbox_for(config) {
+            Some(sandbox) => {
+                sandbox.apply(&mut command).map_err(|error| {
+                    VfsError::Io(format!("sandbox for mcp server {name}: {error}"))
+                })?;
+            }
+            None if config.unsandboxed => {
+                tracing::warn!(server = %name, "MCP server runs UNSANDBOXED (unsandboxed = true)");
+            }
+            None => {}
+        }
         let context = ConnectContext {
             timeout: Duration::from_secs(30),
             client_name: "nils".to_string(),
@@ -244,6 +287,68 @@ mod tests {
     use crate::MountTable;
     use std::collections::HashMap;
 
+    struct RecordingSpawner {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SpawnSandbox for RecordingSpawner {
+        fn apply(&self, command: &mut tokio::process::Command) -> std::io::Result<()> {
+            self.calls.lock().unwrap().push(format!("{command:?}"));
+            Ok(())
+        }
+    }
+
+    fn provider_with(
+        config: McpServerConfig,
+        sandbox: Option<Arc<dyn SpawnSandbox>>,
+    ) -> McpProvider {
+        McpProvider::new(
+            vec![("demo".to_string(), config)],
+            std::env::temp_dir(),
+            sandbox,
+        )
+    }
+
+    fn demo_config(unsandboxed: bool) -> McpServerConfig {
+        McpServerConfig {
+            command: "true".to_string(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            unsandboxed,
+        }
+    }
+
+    #[test]
+    fn sandbox_is_wired_by_default() {
+        let provider = provider_with(
+            demo_config(false),
+            Some(Arc::new(RecordingSpawner {
+                calls: std::sync::Mutex::new(Vec::new()),
+            })),
+        );
+        let config = provider.servers.get("demo").unwrap();
+        assert!(provider.sandbox_for(config).is_some());
+    }
+
+    #[test]
+    fn unsandboxed_true_opts_out_of_containment() {
+        let provider = provider_with(
+            demo_config(true),
+            Some(Arc::new(RecordingSpawner {
+                calls: std::sync::Mutex::new(Vec::new()),
+            })),
+        );
+        let config = provider.servers.get("demo").unwrap();
+        assert!(provider.sandbox_for(config).is_none());
+    }
+
+    #[test]
+    fn absent_hook_leaves_the_child_untouched() {
+        let provider = provider_with(demo_config(false), None);
+        let config = provider.servers.get("demo").unwrap();
+        assert!(provider.sandbox_for(config).is_none());
+    }
+
     #[tokio::test]
     async fn reads_a_resource_from_a_live_mcp_server() {
         let fixture = concat!(
@@ -258,6 +363,7 @@ mod tests {
             command: "python3".to_string(),
             args: vec![fixture.to_string()],
             env: HashMap::new(),
+            unsandboxed: true,
         };
         let table =
             MountTable::new_with_mcp(directory.path(), vec![("demo".to_string(), config)]).unwrap();

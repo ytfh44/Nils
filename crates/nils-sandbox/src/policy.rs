@@ -121,6 +121,40 @@ impl SandboxPolicy {
                 });
             }
         }
+        Self::common(&mut rules, runtime);
+        SandboxPolicy {
+            rules,
+            network: runtime.network(),
+        }
+    }
+
+    /// Looks up the rule granting `path`, if any (first match wins).
+    #[must_use]
+    pub fn rule_for(&self, path: &Path) -> Option<&SandboxRule> {
+        self.rules.iter().find(|rule| rule.path == path)
+    }
+
+    /// The policy for a plain workspace child (no session namespace), used
+    /// for MCP stdio servers, which get the host view of the workspace
+    /// (0005 sections 5.2 and 5.5): the workspace writable, the system read,
+    /// /tmp writable, same config extras as every sandboxed child.
+    #[must_use]
+    pub fn for_workspace(workspace: &Path, runtime: &SandboxRuntime) -> SandboxPolicy {
+        let mut rules = vec![SandboxRule {
+            path: workspace.to_path_buf(),
+            access: RuleAccess::Writable,
+        }];
+        Self::common(&mut rules, runtime);
+        SandboxPolicy {
+            rules,
+            network: runtime.network(),
+        }
+    }
+
+    /// The shared tail of the policy: /tmp, the system paths, the Rust
+    /// toolchain caches, pseudo-filesystems, device special files, and the
+    /// config extras. Appended to a mode-specific writable prefix.
+    fn common(rules: &mut Vec<SandboxRule>, runtime: &SandboxRuntime) {
         // /tmp is always writable (0005 section 5.2).
         rules.push(SandboxRule {
             path: PathBuf::from("/tmp"),
@@ -172,16 +206,6 @@ impl SandboxPolicy {
                 access: RuleAccess::ReadOnly,
             });
         }
-        SandboxPolicy {
-            rules,
-            network: runtime.network(),
-        }
-    }
-
-    /// Looks up the rule granting `path`, if any (first match wins).
-    #[must_use]
-    pub fn rule_for(&self, path: &Path) -> Option<&SandboxRule> {
-        self.rules.iter().find(|rule| rule.path == path)
     }
 }
 

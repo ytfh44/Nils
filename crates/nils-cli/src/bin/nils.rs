@@ -367,10 +367,33 @@ fn doctor() -> Result<()> {
         }
         println!("network  : {}", runtime.network().as_str());
     }
-    // The recorded MCP gap (D22, 0005 section 5.5): oi-kit alpha.16's
-    // spawn_stdio exposes no Command hook, so MCP stdio children stay
-    // unsandboxed until oi-kit adds one.
-    println!("mcp stdio children: unsandboxed (oi-kit spawn_stdio has no Command hook; D22 gap)");
+    // MCP stdio children are contained like every other agent-spawned
+    // child (D22, 0005 section 5.5); servers explicitly opted out via
+    // [mcp.servers.<name>] unsandboxed = true are listed here.
+    match &config {
+        Some(config) => {
+            let opted_out: Vec<&String> = config
+                .mcp
+                .servers
+                .iter()
+                .filter(|(_, server)| server.unsandboxed)
+                .map(|(name, _)| name)
+                .collect();
+            if opted_out.is_empty() {
+                println!("mcp stdio   : all servers sandboxed (default)");
+            } else {
+                println!(
+                    "mcp stdio   : UNSANDBOXED: {}",
+                    opted_out
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+        None => println!("mcp stdio   : unknown (config unreadable)"),
+    }
     println!(
         "git      : {}",
         std::process::Command::new("git")

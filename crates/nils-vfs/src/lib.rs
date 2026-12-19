@@ -651,12 +651,30 @@ impl MountTable {
         workspace: impl Into<PathBuf>,
         servers: Vec<(String, mcp::McpServerConfig)>,
     ) -> Result<Self, VfsError> {
+        Self::with_mcp_sandbox(workspace, servers, None)
+    }
+
+    /// The full constructor: like [`MountTable::new_with_mcp`] but the
+    /// MCP stdio children spawn through `mcp_sandbox` (D22).
+    pub fn new_with_mcp_sandboxed(
+        workspace: impl Into<PathBuf>,
+        servers: Vec<(String, mcp::McpServerConfig)>,
+        mcp_sandbox: Option<Arc<dyn mcp::SpawnSandbox>>,
+    ) -> Result<Self, VfsError> {
+        Self::with_mcp_sandbox(workspace, servers, mcp_sandbox)
+    }
+
+    fn with_mcp_sandbox(
+        workspace: impl Into<PathBuf>,
+        servers: Vec<(String, mcp::McpServerConfig)>,
+        mcp_sandbox: Option<Arc<dyn mcp::SpawnSandbox>>,
+    ) -> Result<Self, VfsError> {
         let workspace = workspace.into();
         let local = Arc::new(LocalProvider::new(workspace.clone())?);
         let mem: Arc<dyn Provider> = Arc::new(MemProvider::default());
         let help: Arc<dyn Provider> = Arc::new(HelpProvider::new());
         let web = Arc::new(web::WebProvider::new()?);
-        let mcp = Arc::new(mcp::McpProvider::new(servers, workspace));
+        let mcp = Arc::new(mcp::McpProvider::new(servers, workspace, mcp_sandbox));
         let res: Arc<dyn Provider> = Arc::new(res::ResProvider::new(web, mcp));
         Ok(Self {
             mounts: RwLock::new(vec![
@@ -953,7 +971,7 @@ pub fn is_url(raw: &str) -> bool {
 pub mod mcp;
 pub mod proc;
 pub mod res;
-pub use mcp::McpServerConfig;
+pub use mcp::{McpServerConfig, SpawnSandbox};
 pub use proc::{Jobs, ProcProvider};
 pub mod web;
 
