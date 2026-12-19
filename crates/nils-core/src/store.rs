@@ -31,6 +31,8 @@ struct SessionMeta {
     model: String,
     created_at: String,
     title: Option<String>,
+    #[serde(default)]
+    mode: ApprovalMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,10 +67,20 @@ pub struct NilsStore {
     root: PathBuf,
     mcp_servers: Vec<(String, McpServerConfig)>,
     seq: Mutex<HashMap<String, u64>>,
+    /// The shared (MountTable, JobRegistry) per session, kept for the
+    /// lifetime of the session so every load sees the same in-memory state:
+    /// /mem persists across loads and /proc keeps background jobs. Created
+    /// once per session id, evicted on delete.
+    contexts: Mutex<HashMap<String, SessionContext>>,
     /// Per-session FUSE namespace handles (D18). One registry per store:
     /// it is not process-global, and `NilsSession` never carries a
     /// handle.
     namespaces: Arc<NamespaceRegistry>,
+}
+
+struct SessionContext {
+    mounts: Arc<MountTable>,
+    jobs: Arc<JobRegistry>,
 }
 
 impl NilsStore {
@@ -81,8 +93,35 @@ impl NilsStore {
             root: root.into(),
             mcp_servers,
             seq: Mutex::new(HashMap::new()),
+            contexts: Mutex::new(HashMap::new()),
             namespaces: Arc::new(NamespaceRegistry::new()),
         }
+    }
+
+    /// Returns the session's shared (mount table, job registry), reusing
+    /// the cached pair when this session id is already known. The first
+    /// call (create or first post-restart load) builds them and caches.
+    fn session_context(
+        &self,
+        id: &str,
+        workspace: &Path,
+    ) -> Result<(Arc<MountTable>, Arc<JobRegistry>)> {
+        if let Some(ctx) = self.contexts.lock().unwrap().get(id) {
+            return Ok((ctx.mounts.clone(), ctx.jobs.clone()));
+        }
+        let mounts = Arc::new(MountTable::new_with_mcp(
+            workspace.to_path_buf(),
+            self.mcp_servers.clone(),
+        )?);
+        let jobs = Arc::new(JobRegistry::new());
+        self.contexts.lock().unwrap().insert(
+            id.to_string(),
+            SessionContext {
+                mounts: mounts.clone(),
+                jobs: jobs.clone(),
+            },
+        );
+        Ok((mounts, jobs))
     }
 
     pub fn root(&self) -> &Path {
@@ -103,6 +142,8 @@ impl NilsStore {
                 "session {id} namespace mount is busy; leaving it for the daemon-start sweep"
             );
         }
+        // Release the cached table/jobs for this session.
+        self.contexts.lock().unwrap().remove(id);
         if directory.exists() {
             remove_session_dir(&directory)?;
         }
@@ -177,25 +218,22 @@ impl NilsStore {
             model: model.into(),
             created_at: chrono::Utc::now().to_rfc3339(),
             title: title.clone(),
+            mode,
         };
         write_meta(&self.meta_path(&id), &meta)?;
         std::fs::write(self.events_path(&id), b"")
             .with_context(|| format!("create events file for {id}"))?;
         self.seq.lock().unwrap().insert(id.clone(), 0);
-        let mounts = Arc::new(MountTable::new_with_mcp(
-            workspace.clone(),
-            self.mcp_servers.clone(),
-        )?);
+        let (mounts, jobs) = self.session_context(&id, &workspace)?;
         // Mount the per-session namespace (D18): idempotent per session id,
         // degrading to Vfs instead of failing session creation.
         let namespace = self
             .namespaces
             .ensure(&id, mounts.clone(), self.ns_root(&id));
         // The /proc/exec launch verb (D24): the session owns the job
-        // registry and the launcher; the launcher reads the process-wide
-        // exec policy lazily at launch time (the approval router may be
-        // injected after session construction).
-        let jobs = Arc::new(JobRegistry::new());
+        // registry (shared via the session context) and the launcher; the
+        // launcher reads the process-wide exec policy lazily at launch time
+        // (the approval router may be injected after session construction).
         let launcher = Arc::new(BrokerExecLauncher::new(
             jobs.clone(),
             SessionSandboxCtx {
@@ -305,19 +343,14 @@ impl SessionLoader<NilsSession> for NilsStore {
             .lock()
             .unwrap()
             .insert(session_id.to_string(), max_seq);
-        let mounts = Arc::new(MountTable::new_with_mcp(
-            meta.workspace.clone(),
-            self.mcp_servers.clone(),
-        )?);
-        // Loading re-uses the live mount when the registry still holds it
-        // (idempotent per session id); after a daemon restart the registry
-        // is empty and the mount is created anew.
+        // Loading re-uses the cached (mounts, jobs) pair when this session
+        // id is known to this store; the namespace registry is idempotent
+        // per session id, so the FUSE projection and the /mem view stay
+        // consistent across loads.
+        let (mounts, jobs) = self.session_context(&meta.id, &meta.workspace)?;
         let namespace = self
             .namespaces
             .ensure(&meta.id, mounts.clone(), self.ns_root(&meta.id));
-        // The /proc/exec launch verb (D24), as in create: the launcher
-        // reads the process-wide exec policy lazily at launch time.
-        let jobs = Arc::new(JobRegistry::new());
         let launcher = Arc::new(BrokerExecLauncher::new(
             jobs.clone(),
             SessionSandboxCtx {
@@ -326,7 +359,7 @@ impl SessionLoader<NilsSession> for NilsStore {
                 mounts: mounts.clone(),
                 ns_mode: namespace.mode,
                 ns_root: namespace.ns_root.clone(),
-                mode: ApprovalMode::Ask,
+                mode: meta.mode,
             },
         ));
         let mut session = NilsSession::new_with_launcher(
@@ -335,7 +368,7 @@ impl SessionLoader<NilsSession> for NilsStore {
             mounts,
             meta.provider,
             meta.model,
-            ApprovalMode::Ask,
+            meta.mode,
             namespace,
             jobs,
             launcher,
@@ -431,5 +464,115 @@ impl NilsStore {
             },
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oi_kit_agent::machine::SessionLoader;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "nils-store-test-{}-{tag}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp root");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn temp_workspace() -> TempDir {
+        TempDir::new("ws")
+    }
+
+    #[tokio::test]
+    async fn mem_survives_reload_within_store() {
+        let dir = temp_workspace();
+        let store = NilsStore::new(dir.path());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let created = store
+            .create(&ws, "mock", "m", ApprovalMode::Ask, None)
+            .expect("create");
+        created
+            .mounts
+            .write("/mem/note.txt", b"hello mem")
+            .await
+            .expect("write to /mem");
+        let id = created.id.clone();
+        let before = created.conversation.clone();
+        let _ = before;
+        drop(created);
+        let reloaded = store.load(&id).await.expect("load");
+        let bytes = reloaded
+            .mounts
+            .read("/mem/note.txt")
+            .await
+            .expect("read from /mem after reload");
+        assert_eq!(bytes.bytes, b"hello mem");
+    }
+
+    #[tokio::test]
+    async fn background_jobs_survive_reload() {
+        let dir = temp_workspace();
+        let store = NilsStore::new(dir.path());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let created = store
+            .create(&ws, "mock", "m", ApprovalMode::Ask, None)
+            .expect("create");
+        let job = created
+            .jobs
+            .spawn_shell("sleep 30".to_string())
+            .await
+            .expect("spawn background job");
+        let id = created.id.clone();
+        drop(created);
+        let reloaded = store.load(&id).await.expect("load");
+        assert!(
+            reloaded.jobs.status(job).is_some(),
+            "the reloaded session sees the background job"
+        );
+        let _ = reloaded.jobs.cancel(job);
+    }
+
+    #[tokio::test]
+    async fn load_restores_persisted_approval_mode() {
+        let dir = temp_workspace();
+        let store = NilsStore::new(dir.path());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let created = store
+            .create(&ws, "mock", "m", ApprovalMode::Auto, None)
+            .expect("create");
+        let id = created.id.clone();
+        let reloaded = store.load(&id).await.expect("load");
+        assert_eq!(reloaded.mode, ApprovalMode::Auto);
+    }
+
+    #[test]
+    fn meta_without_mode_parses_as_ask() {
+        let raw = r#"{"version":1,"id":"abc","workspace":"/tmp/ws","provider":"mock","model":"m","created_at":"2026-01-01T00:00:00Z","title":null}"#;
+        let meta: SessionMeta = serde_json::from_str(raw).expect("legacy meta parses");
+        assert_eq!(meta.mode, ApprovalMode::Ask);
     }
 }

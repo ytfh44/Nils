@@ -527,11 +527,32 @@ impl HelpProvider {
         let mut docs = HashMap::new();
         docs.insert(
             "README.md".to_string(),
-            "Nils help\n\n/work  local workspace\n/mem   session memory\n/help  this directory\n/res   remote resources (M2)\n".to_string(),
+            concat!(
+                "Nils help\n\n",
+                "/work  session workspace (read-write)\n",
+                "/mem   session memory, persists while the daemon runs\n",
+                "/res   remote resources (mcp: listed servers read-only; web: HTTP read/write)\n",
+                "/help  this directory\n",
+                "/proc  session jobs (status/stdout/stderr; write kill to cancel) and exec\n",
+                "       (write a JSON {argv|command} to /proc/exec to launch a job; read it\n",
+                "       for recent launch history; argv takes precedence when both are given)\n",
+            )
+            .to_string(),
         );
         docs.insert(
             "tools.md".to_string(),
-            "read, write, ls, grep, glob, shell, help: local tools (M1)".to_string(),
+            concat!(
+                "read   read a file from /work, /mem, /res, /help\n",
+                "write  write a file under /work or /mem\n",
+                "edit   replace old_string with new_string in a file\n",
+                "ls     list a directory\n",
+                "grep   search file contents by regex\n",
+                "glob   find files by glob\n",
+                "shell  run a command in the session namespace (background jobs at /proc/<id>)\n",
+                "help   this help\n",
+                "ns     show the namespace: mounts, specs, generation, and mode\n",
+            )
+            .to_string(),
         );
         Self { docs }
     }

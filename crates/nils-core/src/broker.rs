@@ -13,7 +13,6 @@
 //! daemon start via `NilsBroker::set_approval`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -50,6 +49,9 @@ pub const BUILTIN_TOOLS: &[&str] = &[
 
 /// The audit log file under the audit dir (0005 section 4.5).
 const AUDIT_FILE: &str = "broker.jsonl";
+/// Lock file serializing the audit max-seq read and the append across
+/// processes (stdlib `File::lock`, 1.89+).
+const AUDIT_LOCK_FILE: &str = "broker.jsonl.lock";
 
 /// The audit record version.
 const AUDIT_VERSION: u8 = 1;
@@ -161,10 +163,6 @@ pub struct NilsBroker {
     approval: Mutex<Arc<dyn BrokerApproval>>,
     /// `state_dir/audit`, created 0700 on the first write.
     audit_dir: PathBuf,
-    /// Per-process audit sequence, seeded at the first write from the
-    /// current line count of the file.
-    audit_seq: AtomicU64,
-    audit_seeded: Mutex<bool>,
 }
 
 impl NilsBroker {
@@ -181,8 +179,6 @@ impl NilsBroker {
             matrix,
             approval: Mutex::new(approval),
             audit_dir,
-            audit_seq: AtomicU64::new(0),
-            audit_seeded: Mutex::new(false),
         }
     }
 
@@ -682,10 +678,39 @@ impl NilsBroker {
             .clone()
             .or_else(|| req.workspace.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if std::fs::create_dir_all(&self.audit_dir).is_err() {
+            tracing::warn!("broker audit dir could not be created");
+            return None;
+        }
+        let lock_path = self.audit_dir.join(AUDIT_LOCK_FILE);
+        let lock_file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(%error, "broker audit lock could not be opened");
+                return None;
+            }
+        };
+        if let Err(error) = lock_file.lock() {
+            tracing::warn!(%error, "broker audit lock could not be taken");
+            return None;
+        }
+        let seq = match self.next_audit_seq(&lock_file) {
+            Ok(seq) => seq,
+            Err(error) => {
+                tracing::warn!(%error, "broker audit sequence could not be read");
+                return None;
+            }
+        };
         let record = json!({
             "v": AUDIT_VERSION,
             "ts": chrono::Utc::now().to_rfc3339(),
-            "seq": self.next_audit_seq(),
+            "seq": seq,
             "pid": req.pid,
             "ppid": req.ppid,
             "cwd": cwd,
@@ -711,21 +736,24 @@ impl NilsBroker {
         }
     }
 
-    /// The next audit sequence number: an `AtomicU64` seeded at the first
-    /// write from the current line count of the file.
-    fn next_audit_seq(&self) -> u64 {
-        let mut seeded = self.audit_seeded.lock().unwrap();
-        if !*seeded {
-            let existing = std::fs::read_to_string(self.audit_dir.join(AUDIT_FILE))
-                .map(|raw| raw.lines().count())
-                .unwrap_or(0);
-            self.audit_seq.store(existing as u64, Ordering::Relaxed);
-            *seeded = true;
-        }
-        drop(seeded);
-        // The counter holds the last sequence already in the file (the seed),
-        // so the next record is one past it.
-        self.audit_seq.fetch_add(1, Ordering::Relaxed) + 1
+    /// The next audit sequence number, allocated under an exclusive lock on
+    /// `broker.jsonl.lock`: the highest `seq` present in the file plus one.
+    /// The lock makes the read-max-then-append pair atomic across processes
+    /// (nilsd, nils run, tests), so sequences are unique even when two
+    /// processes write concurrently. Malformed lines are ignored.
+    fn next_audit_seq(&self, guard: &std::fs::File) -> std::io::Result<u64> {
+        let _ = guard; // held by the caller for the whole read-modify-append
+        let path = self.audit_dir.join(AUDIT_FILE);
+        let max = std::fs::read_to_string(&path)
+            .map(|raw| {
+                raw.lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter_map(|value| value.get("seq").and_then(serde_json::Value::as_u64))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        Ok(max + 1)
     }
 }
 
@@ -865,6 +893,7 @@ mod tests {
     use super::*;
     use crate::cli_registry::{CliSubcommand, CliToolEntry, CliToolRegistry};
     use crate::config::ApprovalTier;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A unique directory under the system temp dir, for tests that need
     /// real paths (the nils-core crate has no tempfile dev-dependency).
@@ -1643,5 +1672,63 @@ Options:\n  \
         );
         assert!(!probe.exists(), "the sandbox blocked the write");
         let _ = std::fs::remove_file(&probe);
+    }
+
+    #[test]
+    fn audit_seq_is_seeded_from_max_existing_seq_and_unique_across_brokers() {
+        let root = TempDir::new("audit-seed");
+        let audit_dir = root.join("state").join("audit");
+        std::fs::create_dir_all(&audit_dir).expect("audit dir");
+        // Non-contiguous seqs plus a malformed line: the seed must be max+1,
+        // not the line count.
+        std::fs::write(
+            audit_dir.join(AUDIT_FILE),
+            concat!(
+                "{\"v\":1,\"seq\":4}\n",
+                "not-json\n",
+                "{\"v\":1,\"seq\":9}\n"
+            ),
+        )
+        .expect("seed audit file");
+
+        let (s1, broker1) = broker_for(
+            &root,
+            ApprovalMode::Auto,
+            matrix(
+                ApprovalTier::Allow,
+                ApprovalTier::Allow,
+                ApprovalTier::Allow,
+            ),
+            Arc::new(FakeApproval::new(FakeOutcome::Grant(Permission::AllowOnce))),
+        );
+        let (s2, broker2) = broker_for(
+            &root,
+            ApprovalMode::Auto,
+            matrix(
+                ApprovalTier::Allow,
+                ApprovalTier::Allow,
+                ApprovalTier::Allow,
+            ),
+            Arc::new(FakeApproval::new(FakeOutcome::Grant(Permission::AllowOnce))),
+        );
+        let _ = (s1, s2);
+        let mut seen = Vec::new();
+        for broker in [&broker1, &broker2, &broker1, &broker2] {
+            let req = request("read", json!({ "path": "x" }));
+            broker.write_audit(&req, None, "allow", "ok", std::time::Instant::now());
+            let raw = std::fs::read_to_string(audit_path(&root)).expect("audit file");
+            let last = raw
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .next_back()
+                .expect("at least one record");
+            seen.push(last["seq"].as_u64().unwrap());
+        }
+        assert_eq!(seen, vec![10, 11, 12, 13]);
+        assert_eq!(
+            seen.iter().collect::<std::collections::HashSet<_>>().len(),
+            seen.len(),
+            "every record carries a unique seq"
+        );
     }
 }

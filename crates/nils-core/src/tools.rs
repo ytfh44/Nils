@@ -961,9 +961,7 @@ mod tests {
         assert!(text.contains("Documents:"), "{text}");
         assert!(text.contains("/help/README.md: Nils help"), "{text}");
         assert!(
-            text.contains(
-                "/help/tools.md: read, write, ls, grep, glob, shell, help: local tools (M1)"
-            ),
+            text.contains("/help/tools.md: read   read a file from /work, /mem, /res, /help"),
             "{text}"
         );
         assert!(
