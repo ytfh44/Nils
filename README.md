@@ -16,6 +16,7 @@ target/debug/nils run --provider mock --mode auto 'read Cargo.toml'
 target/debug/nils doctor
 target/debug/nils sessions list
 target/debug/nils config show     # inspect config, including the [approval] matrix
+target/debug/nils tool read --args '{"path":"/work/Cargo.toml"}'   # call a tool through the daemon (broker)
 ```
 
 In the TUI: type a prompt and press Enter; tool activity appears as `[tool] ...`; approvals use `y` (once) / `a` (always) / `n` (deny); `/diff` shows the workspace git diff; `/new` starts a session; `/quit` exits. Read-tier tools run without asking; `write`/`edit` and `shell` ask by default; `--mode auto` skips the prompts, but an explicit `deny` still wins.
@@ -23,19 +24,25 @@ In the TUI: type a prompt and press Enter; tool activity appears as `[tool] ...`
 ## Architecture
 
 ```text
-nils (ratatui) / nils acp / editors / custom clients
+nils (ratatui) / nils acp / editors / custom clients / nils tool (broker client)
                  │ ACP (WebSocket or stdio)
                  ▼
-              nilsd
-        ┌────────┴────────┐
-     nils-core         nils-vfs
-  oi-kit machine     mount table / FUSE
-  tools / JSONL      /work /mem /res /help /proc
+              nilsd  (supervisor; not sandboxed)
+   ┌────────────┼─────────────┐
+nils-core    nils-tools    nils-sandbox
+machine      --help parsing  landlock/seccomp/netns
+broker       → broker tools  (policy from specs)
+JSONL/approvals
+   │
+nils-vfs: mount table / FUSE projection
+/work  /mem  /res  /help  /proc (+exec verb)
 ```
 
-- **nils-vfs**: URL/path routing over a mount table (`/work` workspace, `/mem` session KV, `/res` resources, `/help` read-only docs, `/proc` session jobs), with a scheme spec per mount (`backing`, `immutable`, `scope`, `policy`) and a Linux FUSE projection.
-- **nils-core**: oi-kit state machine, providers, tiered approvals, JSONL sessions, auto-compaction, and the tools (`read`, `write`, `edit`, `ls`, `grep`, `glob`, `shell`, `help`).
-- **nils-acp**: stdio ACP, the loopback WS daemon, the permission round-trip, and the `nils/*` extensions.
+- **nils-vfs**: URL/path routing over a mount table (`/work` workspace, `/mem` session KV, `/res` resources, `/help` read-only docs, `/proc` session jobs + the `exec` launch verb), with a scheme spec per mount (`backing`, `immutable`, `scope`, `policy`) and a Linux FUSE projection per session.
+- **nils-core**: oi-kit state machine, providers, tiered approvals, JSONL sessions, auto-compaction, the tools (`read`, `write`, `edit`, `ls`, `grep`, `glob`, `shell`, `help`, `ns`), the broker (`nils tool` over the control plane), the CLI-tool registry, and the `/proc/exec` launcher.
+- **nils-tools**: `--help` parsing that turns config-listed CLIs into broker tools (subcommand granularity, sha256 pins).
+- **nils-sandbox**: landlock path policy derived from the mount specs, a seccomp syscall baseline, and optional network namespaces - applied to every agent-spawned child.
+- **nils-acp**: stdio ACP, the loopback WS daemon, the permission round-trip, and the `nils/*` + `nils/tool/*` extensions.
 - **nils-tui**: minimal ratatui client.
 
 The design records under [Docs](#docs) cover specs, tiers, selectors, `/proc`, and the error mapping in depth.
@@ -70,6 +77,7 @@ FUSE tests skip automatically when `/dev/fuse` is unavailable; the tools do not 
 - [Environment as a namespace](docs/design/0002-environment-as-namespace.md)
 - [v0 bootstrap decisions](docs/design/0003-nils-bootstrap-decisions.md)
 - [Why specs, tiers, and device mounts](docs/design/0004-spec-tiers-and-device-mounts.md)
+- [Unified namespace and broker](docs/design/0005-unified-namespace-and-broker.md)
 - [v0 acceptance record](docs/acceptance-v0.md)
 
 ## License
