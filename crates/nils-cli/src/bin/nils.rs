@@ -22,23 +22,6 @@ fn init_sandbox_runtime(config: Option<&NilsConfig>) {
     };
 }
 
-/// Registers the discovered CLI tools (D23, 0005 section 6) from the
-/// loaded config and installs the process-wide registry. Best-effort: a
-/// failure warns on stderr and never blocks startup - the builtin tools
-/// are unaffected.
-fn init_cli_registry(config: Option<&NilsConfig>) {
-    let default = NilsConfig::default();
-    let config = config.unwrap_or(&default);
-    match nils_tools::register(config) {
-        Ok(registry) => {
-            nils_core::cli_registry::set_registry(registry);
-        }
-        Err(error) => {
-            eprintln!("nils: cli tool registration failed: {error}");
-        }
-    }
-}
-
 #[derive(Parser)]
 #[command(name = "nils", version, about = "Nils coding agent harness")]
 struct Cli {
@@ -119,7 +102,6 @@ async fn main() -> Result<()> {
     if !matches!(cli.command, Some(Command::Run { .. })) {
         let config = NilsConfig::load(None).ok();
         init_sandbox_runtime(config.as_ref());
-        init_cli_registry(config.as_ref());
     }
     match cli.command {
         None => {
@@ -160,7 +142,7 @@ async fn main() -> Result<()> {
             }
             other => anyhow::bail!("unknown daemon action {other}"),
         },
-        Some(Command::Sessions { action, id }) => sessions(&action, id)?,
+        Some(Command::Sessions { action, id }) => sessions(&action, id).await?,
         Some(Command::Config { action }) => config_command(&action)?,
         Some(Command::Doctor) => doctor()?,
         Some(Command::Tool {
@@ -190,7 +172,6 @@ async fn run(
     anyhow::ensure!(!prompt.trim().is_empty(), "nils run requires a prompt");
     let mut config = NilsConfig::load(config_path.as_deref())?;
     init_sandbox_runtime(Some(&config));
-    init_cli_registry(Some(&config));
     if let Some(provider) = provider {
         config.provider = provider;
     }
@@ -223,7 +204,7 @@ async fn run(
     eprintln!("session: {}", result.session_id);
     Ok(())
 }
-fn sessions(action: &str, id: Option<String>) -> Result<()> {
+async fn sessions(action: &str, id: Option<String>) -> Result<()> {
     let store = NilsStore::new(state_dir());
     match action {
         "list" => {
@@ -248,8 +229,23 @@ fn sessions(action: &str, id: Option<String>) -> Result<()> {
         }
         "delete" => {
             let id = id.context("nils sessions delete requires an id")?;
-            store.delete(&id)?;
-            println!("deleted {id}");
+            match delete_via_daemon(&id).await {
+                Ok(()) => println!("deleted {id}"),
+                Err(error) => match nils_acp::daemon::read() {
+                    Some(info) if nils_acp::daemon::alive(&info) => {
+                        anyhow::bail!(
+                            "the daemon rejected the delete: {error:#}; inspect `nils daemon status`"
+                        );
+                    }
+                    _ => {
+                        store.delete(&id)?;
+                        println!("deleted {id}");
+                        eprintln!(
+                            "note: the daemon is not running; live mounts (if any) are swept on the next daemon start"
+                        );
+                    }
+                },
+            }
         }
         other => anyhow::bail!("unknown sessions action {other}"),
     }
@@ -423,21 +419,63 @@ async fn tool_command(
     workspace: Option<PathBuf>,
     json_output: bool,
 ) -> i32 {
-    // The sandbox runtime and the discovered-CLI registry are
-    // process-wide (D22, D23); this path delegates the spawn to the
-    // daemon, but the init keeps every entry point consistent
-    // (idempotent - the first init wins). The registry drives the
-    // subcommand surface below.
+    // The sandbox runtime is process-wide (D22); the init keeps every
+    // entry point consistent (idempotent - the first init wins). The
+    // subcommand surface below comes from the daemon (D23).
     let config = NilsConfig::load(None).ok();
     init_sandbox_runtime(config.as_ref());
-    init_cli_registry(config.as_ref());
 
+    // The daemon owns the tool table (D23): fetch it, then decide how to
+    // shape the call. There is exactly one registry in play (the
+    // daemon's); a locally-kept copy could disagree with it.
+    let info = match nils_acp::daemon::read() {
+        Some(info) if nils_acp::daemon::alive(&info) => info,
+        _ => match nils_acp::daemon::ensure() {
+            Ok(info) => info,
+            Err(error) => {
+                eprintln!("nils tool: daemon unavailable: {error}");
+                eprintln!("next: start it with `nils daemon start`");
+                return 3;
+            }
+        },
+    };
+    let mut socket = match tokio_tungstenite::connect_async(info.url()).await {
+        Ok((socket, _)) => socket,
+        Err(error) => {
+            eprintln!(
+                "nils tool: cannot connect to the daemon at {}: {error}",
+                info.url()
+            );
+            eprintln!("next: check `nils daemon status`");
+            return 3;
+        }
+    };
+    let tool_list =
+        match rpc_once_on(&mut socket, "nils-tool-list", "nils/tool/list", json!({})).await {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("nils tool: cannot reach the daemon's tool list: {error:#}");
+                eprintln!("next: check `nils daemon status`");
+                return 3;
+            }
+        };
+    if let Some(error) = tool_list.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        eprintln!("nils tool: the daemon rejected nils/tool/list: {message}");
+        eprintln!("next: check `nils daemon status`");
+        return 3;
+    }
+    let daemon_tools = parse_tool_list(tool_list.get("result").unwrap_or(&Value::Null));
+    let entry = daemon_tools
+        .iter()
+        .find(|tool| tool.name == name && tool.source == "cli");
     // The raw argv for a discovered CLI tool (D23, 0005 section 6): the
     // trailing tokens plus the --args JSON array form (both documented
-    // in the subcommand help). Builtin (or locally unknown) tools keep
+    // in the subcommand help). Builtin (or daemon-unknown) tools keep
     // the --args JSON object form.
-    let registry = nils_core::cli_registry::registry();
-    let entry = registry.and_then(|registry| registry.resolve(name));
     let (argv, args_value) = match entry {
         Some(_) => {
             let mut raw_argv = subcommand.clone();
@@ -479,7 +517,7 @@ async fn tool_command(
             // subcommand (the first argv element), and an unknown one is
             // a next-step error (0002 rule 7).
             if let Some(entry) = &entry
-                && entry.has_subcommands()
+                && !entry.subcommands.is_empty()
             {
                 match raw_argv.first() {
                     None => {
@@ -488,10 +526,7 @@ async fn tool_command(
                         return 3;
                     }
                     Some(first) => {
-                        if registry
-                            .and_then(|registry| registry.resolve_subcommand(name, first))
-                            .is_none()
-                        {
+                        if !entry.subcommands.iter().any(|sub| sub == first) {
                             eprintln!("nils tool: {name} has no subcommand {first:?}");
                             print_subcommand_next_step(entry);
                             return 3;
@@ -542,28 +577,6 @@ async fn tool_command(
     let pid = Some(std::process::id());
     let ppid = current_ppid();
 
-    let info = match nils_acp::daemon::read() {
-        Some(info) if nils_acp::daemon::alive(&info) => info,
-        _ => match nils_acp::daemon::ensure() {
-            Ok(info) => info,
-            Err(error) => {
-                eprintln!("nils tool: daemon unavailable: {error}");
-                eprintln!("next: start it with `nils daemon start`");
-                return 3;
-            }
-        },
-    };
-    let mut socket = match tokio_tungstenite::connect_async(info.url()).await {
-        Ok((socket, _)) => socket,
-        Err(error) => {
-            eprintln!(
-                "nils tool: cannot connect to the daemon at {}: {error}",
-                info.url()
-            );
-            eprintln!("next: check `nils daemon status`");
-            return 3;
-        }
-    };
     // The protocol does not require initialize before nils/tool/* (additive,
     // consistent with the existing nils/* extensions), so the call goes
     // straight out.
@@ -645,14 +658,126 @@ async fn tool_command(
     }
 }
 
-/// The next-step (0002 rule 7) listing the entry's known subcommands.
-fn print_subcommand_next_step(entry: &nils_core::cli_registry::CliToolEntry) {
-    let known = entry
-        .subcommands
-        .iter()
-        .map(|sub| sub.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+/// Parses the `nils/tool/list` result.
+struct DaemonCliEntry {
+    name: String,
+    source: String,
+    #[allow(dead_code)]
+    tier: String,
+    subcommands: Vec<String>,
+}
+
+fn parse_tool_list(result: &Value) -> Vec<DaemonCliEntry> {
+    result
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| DaemonCliEntry {
+                    name: tool
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    source: tool
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("builtin")
+                        .to_string(),
+                    tier: tool
+                        .get("tier")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    subcommands: tool
+                        .get("subcommands")
+                        .and_then(Value::as_array)
+                        .map(|subs| {
+                            subs.iter()
+                                .filter_map(|sub| sub.get("name").and_then(Value::as_str))
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Sends one request on an established daemon connection and waits for the
+/// response with the same id; notifications are ignored.
+async fn rpc_once_on<S>(
+    socket: &mut S,
+    request_id: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value>
+where
+    S: futures::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
+        + futures::Stream<
+            Item = std::result::Result<WsMessage, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": method,
+        "params": params,
+    });
+    socket
+        .send(WsMessage::Text(request.to_string().into()))
+        .await
+        .with_context(|| "cannot send to the daemon")?;
+    loop {
+        match socket.next().await {
+            Some(Ok(message)) => {
+                let WsMessage::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if value.get("id").and_then(Value::as_str) == Some(request_id) {
+                    return Ok(value);
+                }
+            }
+            Some(Err(error)) => anyhow::bail!("daemon connection error: {error}"),
+            None => anyhow::bail!("the daemon closed the connection"),
+        }
+    }
+}
+
+/// Deletes a session through the daemon so the live namespace mount (if
+/// any) is unmounted by the daemon's own registry (D18).
+async fn delete_via_daemon(id: &str) -> Result<()> {
+    let info = nils_acp::daemon::read()
+        .filter(nils_acp::daemon::alive)
+        .context("daemon not running")?;
+    let (mut socket, _) = tokio_tungstenite::connect_async(info.url())
+        .await
+        .with_context(|| format!("cannot connect to the daemon at {}", info.url()))?;
+    let response = rpc_once_on(
+        &mut socket,
+        &format!("nils-sessions-delete-{id}"),
+        "nils/sessions/delete",
+        json!({ "id": id }),
+    )
+    .await?;
+    if let Some(error) = response.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        anyhow::bail!("the daemon rejected the delete: {message}");
+    }
+    Ok(())
+}
+
+/// The next-step (0002 rule 7) listing the tool's known subcommands.
+fn print_subcommand_next_step(entry: &DaemonCliEntry) {
+    let known = entry.subcommands.join(", ");
     eprintln!("next: known subcommands: {known}");
 }
 

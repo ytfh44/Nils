@@ -246,6 +246,20 @@ pub async fn serve_peer(
                 Ok(list) => reply(&tx, id, json!({ "sessions": list })),
                 Err(error) => error_reply(&tx, id, -32000, error.to_string()),
             },
+            "nils/sessions/delete" => {
+                let session_id = params.get("id").and_then(Value::as_str).unwrap_or_default();
+                if session_id.is_empty() {
+                    error_reply(&tx, id, -32602, "missing session id".to_string());
+                } else {
+                    // Daemon-side delete: the live namespace mount (if any)
+                    // is unmounted through the daemon's own registry, so the
+                    // caller does not need unmount privileges.
+                    match agent.store().delete(session_id) {
+                        Ok(()) => reply(&tx, id, json!({ "ok": true })),
+                        Err(error) => error_reply(&tx, id, -32000, error.to_string()),
+                    }
+                }
+            }
             "nils/diff" => {
                 let session_id = params
                     .get("sessionId")
