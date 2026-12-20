@@ -27,7 +27,7 @@
 | D19 | `ns` model tool (read tier): mounts + generation + mode | `nils-core::tools` |
 | D20 | broker = `nils tool` CLI + `nils/tool/call` WS; ephemeral, session-scoped; audit at `state_dir/audit/broker.jsonl` | `nils-core::broker`, `nils-acp`, `nils-cli` |
 | D21 | Hybrid approval channel (TTY -> session client -> deny+next); recursion guard depth>=1 | `nils-core::broker`, `nils-acp` |
-| D22 | Sandbox default-on for agent-spawned children: landlock (policy from Spec) + seccomp baseline + netns; nilsd installs before exec; MCP stdio children a recorded gap | `nils-sandbox` |
+| D22 | Sandbox default-on for agent-spawned children: landlock (policy from Spec) + seccomp baseline + netns; nilsd installs before exec; MCP stdio children contained via the same hook (per-server `unsandboxed` opt-out) | `nils-sandbox` |
 | D23 | CLI discovery: config-only `[cli.tools.*]`; broker-tool exposure only; subcommand-level tools from top-level `--help`, raw argv; sha256 pin | `nils-tools`, `nils-core::config` |
 | D24 | `/proc/exec` device verb: write=launch (exec-tier approval per launch), read=history | `nils-vfs::proc` |
 | D25 | JobRegistry gains cwd/env hooks (resolves the 0004 section 9 limitation) | `nils-core::jobs` |

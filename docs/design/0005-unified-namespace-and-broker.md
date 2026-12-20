@@ -30,7 +30,7 @@ Full entries land in [0003](0003-nils-bootstrap-decisions.md) as D18-D25.
 | D19 | `ns` model tool (read tier): mounts + generation + mode | `nils-core::tools` |
 | D20 | broker = `nils tool` CLI + `nils/tool/call` WS; ephemeral, session-scoped; audit at `state_dir/audit/broker.jsonl` | `nils-core::broker`, `nils-acp`, `nils-cli` |
 | D21 | Hybrid approval channel (TTY -> session client -> deny+next); recursion guard depth>=1 | `nils-core::broker`, `nils-acp` |
-| D22 | Sandbox default-on for agent-spawned children: landlock (policy from Spec) + seccomp baseline + netns; nilsd installs before exec; MCP stdio children a recorded gap | `nils-sandbox` |
+| D22 | Sandbox default-on for agent-spawned children: landlock (policy from Spec) + seccomp baseline + netns; nilsd installs before exec; MCP stdio children contained via the same hook (per-server `unsandboxed` opt-out) | `nils-sandbox` |
 | D23 | CLI discovery: config-only `[cli.tools.*]`; broker-tool exposure only; subcommand-level tools from top-level `--help`, raw argv; sha256 pin | `nils-tools`, `nils-core::config` |
 | D24 | `/proc/exec` device verb: write=launch (exec-tier approval per launch), read=history | `nils-vfs::proc` |
 | D25 | JobRegistry gains cwd/env hooks (resolves the 0004 section 9 limitation) | `nils-core::jobs` |
@@ -63,7 +63,7 @@ In `Mode::Fuse` the shell's cwd is `ns/work`: existing relative-path commands ke
 
 ### 3.4 Lifecycle
 
-Lazy mount on session create/load; unmount on session delete; a daemon-start sweep removes stale mounts whose owner process is dead (`umount -l` fallback, logged). A session deleted while its shell still runs marks the mount stale for the sweep; jobs die with the session.
+Lazy mount on session create/load; unmount on session delete; a daemon-start sweep removes stale mounts whose owner process is dead (`umount -l` fallback, logged). A session deleted while its shell still runs marks the mount stale for the sweep; jobs die with the session. Within one daemon lifetime, a session load re-uses the session's mount table and job registry from the store's per-session cache (keyed by session id, evicted on delete), so `/mem` and `/proc` stay consistent across loads; after a daemon restart they reset, which is the v0 behavior.
 
 ### 3.5 The ns tool (D19)
 
@@ -103,7 +103,7 @@ The existing `classify` + `NilsToolApproval::check` machinery is reused unchange
 
 ### 4.5 Audit
 
-`state_dir/audit/broker.jsonl` (0600), one record per call: `{v, ts, seq, pid, ppid, cwd, session, tool, args (truncated to 4KB), mode, tier, decision, status, duration_ms}`. Replayable independently of any session; the nilsd log keeps its error-only role.
+`state_dir/audit/broker.jsonl` (0600), one record per call: `{v, ts, seq, pid, ppid, cwd, session, tool, args (truncated to 4KB), mode, tier, decision, status, duration_ms}`. Replayable independently of any session; the nilsd log keeps its error-only role. `seq` is allocated under an exclusive lock on `broker.jsonl.lock` (std `File::lock`) covering the max-seq read and the append, so concurrent processes (nilsd, nils run, tests) can never mint duplicate seqs; malformed lines are ignored when seeding.
 
 ### 4.6 Layering
 
@@ -135,16 +135,16 @@ Every agent-spawned child is contained: shell foreground, background jobs, broke
 
 `[sandbox] enabled = true` by default; `false` disables entirely; doctor reports the state. Landlock unavailable -> loud degradation: an UNSANDBOXED warning in doctor, shell output, and the audit record. Never silent, never a hard failure.
 
-### 5.5 The MCP gap
+### 5.5 MCP stdio children (closed)
 
-oi-kit alpha.16's `spawn_stdio` exposes no Command hook, so MCP stdio children stay unsandboxed this cycle. The gap is recorded here and surfaced by doctor; closing it needs an oi-kit hook.
+MCP stdio children are contained like every other agent-spawned child. nils hands oi-kit a fully built `tokio::process::Command`; the host (nils-core) attaches the same pre_exec containment (`NO_NEW_PRIVS` -> landlock with the workspace ruleset, -> seccomp, plus the configured netns) before `spawn_stdio` starts the process - no oi-kit hook is required. (The earlier "no Command hook" assessment in this section was wrong: the Command has always been constructed by nils, not oi-kit.) The policy is the workspace variant of 5.2: the session workspace writable, `/tmp` writable, system paths read, config extras honored, network per `[sandbox]`. Opt out per server with `[mcp.servers.<name>] unsandboxed = true` - never globally; nilsd warns per opted-out server at startup and `nils doctor` lists them.
 
 ---
 
 ## 6. Discovery (D23)
 
 - **Source**: config-only (`[cli.tools.<name>]`). PATH scanning is rejected: unauditable, unpinnable, and contrary to "every command is an independent file under policy".
-- **Exposure**: broker tools only - `nils tool git ...`, discoverable via help and `nils/tool/list`, **not** in the model's schema list. Rationale: schema overload is the scaling argument against hundreds of tools (Anthropic, "Code execution with MCP", 2025-11); discovery plus composition through the namespace beats exhaustive schemas.
+- **Exposure**: broker tools only - `nils tool git ...`, discoverable via help and `nils/tool/list`, **not** in the model's schema list. The CLI (`nils tool`) resolves the tool table from the daemon at call time - there is exactly one registry (the daemon's), and no client-local copy that could disagree; if the daemon cannot be reached the call fails (exit 3), there is no silent fallback. Rationale: schema overload is the scaling argument against hundreds of tools (Anthropic, "Code execution with MCP", 2025-11); discovery plus composition through the namespace beats exhaustive schemas.
 - **Granularity**: top-level `--help` -> one tool per subcommand; arguments are raw argv. Per-flag typing was rejected: help text is unreliable and flag schemas are a maintenance burden. Manifest entries override tier/description/pin. Parse failure -> the command registers as a single raw-argv tool.
 - **Pinning**: the sha256 of the resolved binary is recorded at registration and re-verified per call; mismatch -> deny with "re-register".
 - **Collisions**: a discovered name colliding with the eight builtin tools is rejected at registration with a next-step.
@@ -157,7 +157,7 @@ oi-kit alpha.16's `spawn_stdio` exposes no Command hook, so MCP stdio children s
 `/proc/exec` joins the device paradigm of 0004 section 9:
 
 - **write = launch**: JSON `{argv: [String], cwd?, timeout_secs?}` or `{command: String}`. argv is the P9-pure form (direct exec, no shell); `command` is `sh -c` sugar, documented as exec-tier shell semantics. Malformed JSON errors with a next-step (0002 rule 7).
-- **read = history**: recent launches, newest first, one line each (`id ts status argv...`). FUSE writes return a byte count, so the job id is read back from history - documented ergonomics.
+- **read = history**: recent launches, newest first, one line each (`id ts status argv...`). History records every launch in the session registry - shell background jobs included - capped at the most recent 100. FUSE writes return a byte count, so the job id is read back from history - documented ergonomics. When both `argv` and `command` are present, `argv` wins (by design).
 - **Every launch is an independent exec-tier event**: approval consults the matrix per launch, even when the writer is the `write` tool (whose own write-tier approval already passed) or a nested caller. This closes the `echo ... > /proc/exec` bypass.
 - Launches run through the broker exec pipeline: policy + sandbox + JobRegistry registration; artifacts are read at `/proc/<id>/{status,stdout,stderr}` as today.
 
@@ -168,7 +168,7 @@ oi-kit alpha.16's `spawn_stdio` exposes no Command hook, so MCP stdio children s
 - No UNOTIF argv supervision (races; the broker already covers argv).
 - No PATH-scanning discovery.
 - No broker call appended to a conversation (flat-model violation).
-- No silent degradation: FUSE, landlock, and the MCP gap all report loudly.
+- No silent degradation: FUSE, landlock, and the MCP `unsandboxed` opt-out all report loudly.
 - No FUSE executable mounts this cycle (sugar, not substance).
 - No schema-list exposure for discovered CLIs.
 - Do not sandbox `nilsd` itself.
@@ -180,7 +180,7 @@ oi-kit alpha.16's `spawn_stdio` exposes no Command hook, so MCP stdio children s
 
 1. Can a new agent discover every capability with `ls`, `cat`, `--help`, `help://`, and `ns`?
 2. Does every tool call - builtin, discovered, or `/proc/exec` - pass the same classify/tier/matrix machinery?
-3. Is there any path by which a process is spawned without a sandbox (when enabled and available), except MCP stdio (recorded gap)?
+3. Is there any path by which a process is spawned without a sandbox (when enabled and available)? No - MCP stdio children are contained like every other child; the only way out is the per-server, loudly-reported `unsandboxed` opt-out.
 4. Does a denied path always name the path and the config knob that would allow it?
 5. Can a broker call be replayed from the audit record alone, without a session?
 6. Does the shell's world (cwd, `../mem`, `../proc`) match the session's `MountTable` exactly?

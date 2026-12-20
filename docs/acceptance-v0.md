@@ -21,7 +21,7 @@ The six flows - headless, ACP stdio, approval round-trip, daemon/WS, TUI, and FU
 
 ## 4. Post-v0 increments (D18-D25)
 
-Landed 2026-12-19 per [0005](design/0005-unified-namespace-and-broker.md), measured against D18-D25 of [0003](design/0003-nils-bootstrap-decisions.md). `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test --workspace` all pass: 241 tests (the v0 snapshot above was measured at 126; +115 across the increments, with FUSE and landlock integration tests running for real on the development host).
+Landed 2026-12-19 per [0005](design/0005-unified-namespace-and-broker.md), measured against D18-D25 of [0003](design/0003-nils-bootstrap-decisions.md). `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test --workspace` all pass: 249 tests (the v0 snapshot above was measured at 126; +115 across the increments, with FUSE and landlock integration tests running for real on the development host).
 
 | Increment | What landed | Verification |
 | --- | --- | --- |
@@ -35,11 +35,23 @@ New known gaps:
 
 | Gap | Impact | Status |
 | --- | --- | --- |
-| MCP stdio children are unsandboxed | oi-kit `spawn_stdio` exposes no Command hook | Recorded (D22); doctor surfaces it; needs an oi-kit hook |
-| `/mem` and background jobs do not persist across `store.load` | A fresh `MountTable` is built per load | Pre-existing v0 property; documented in 0005 |
-| Broker audit `seq` can duplicate across processes | Two writers on one audit file | Accepted under one-daemon-per-user (D5) |
-| CLI and daemon CLI-tool registries can diverge | Configs differ between processes | Inherent to first-init-wins; worst case is a raw-argv pass-through error |
+| _(none open — see the sweep below)_ | | |
 
-## 5. Conclusion
+## 5. Leftover sweep (2026-12-19)
 
-v0 core flows are usable; the CI workflow is in place but still blocked from being pushed by the external token scope. The D18-D25 increments extend the harness from "namespace in the tool layer" to "shell composing over a typed, sandboxed namespace": every increment landed with green fmt/clippy/test and an independent review pass.
+Every item raised by the increment review passes was resolved and re-verified:
+
+| Item | Resolution | Verification |
+| --- | --- | --- |
+| MCP stdio children unsandboxed | nils builds the `Command` itself, so it applies the workspace policy in `pre_exec` like every other child (D22, 0005 section 5.5); per-server opt-out `[mcp.servers.<n>] unsandboxed = true`; nilsd warns per opt-out, doctor lists them | unit (decision matrix) + code path smoke; full e2e via existing MCP fixture test |
+| `/mem` and background jobs lost on `store.load` | `NilsStore` caches (MountTable, JobRegistry) per session id; `load` re-uses them, `delete` evicts | new store tests: `/mem` survives reload; background job visible via `/proc` after reload |
+| Session approval mode reset to Ask on reload | `mode` persisted in `meta.json` (`#[serde(default)]`, legacy metas parse as Ask) | round-trip + legacy-parse tests |
+| Broker audit `seq` could duplicate across processes | whole read-max-then-append now under `File::lock` on `broker.jsonl.lock`; malformed lines ignored when seeding | two-broker test: seqs unique and contiguous from seeded max |
+| CLI and daemon CLI-tool registries could diverge | `nils tool` fetches `nils/tool/list` from the daemon and validates against it; no client-local registry; daemon unreachable -> exit 3 with a next step | end-to-end smoke: demo tool via `[cli.tools.*]`, correct subcommand accept/reject, builtin trailing-arg reject |
+| `nils sessions delete` left mounts behind while the daemon ran | new `nils/sessions/delete` ACP method unmounts via the daemon's own registry; CLI routes through it, falls back to local delete with a stderr note only when the daemon is down | smoke: daemon-path delete exits 0 |
+| nilsd logged nothing | `tracing_subscriber` (env-filter, default info) installed at startup; sweep/MCP warnings reach `nilsd.log` | observed in smoke run |
+| `/help` and `/help/tools.md` still described M1 tools | regenerated for the ten current tools and the /proc verbs | updated assertions green |
+
+## 6. Conclusion
+
+v0 core flows are usable; the CI workflow is in place but still blocked from being pushed by the external token scope. The D18-D25 increments extend the harness from "namespace in the tool layer" to "shell composing over a typed, sandboxed namespace": every increment landed with green fmt/clippy/test and an independent review pass, and the review backlog raised along the way has been closed out (section 5).

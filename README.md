@@ -55,7 +55,7 @@ The design records under [Docs](#docs) cover specs, tiers, selectors, `/proc`, a
 
 **The supervisor is not sandboxed**: `nilsd` runs with the current user's privileges - it is the enforcer. The trust model stays single-user; do not treat Nils as multi-tenant isolation.
 
-**Known gap**: MCP stdio children are unsandboxed - oi-kit's `spawn_stdio` exposes no Command hook (D22). `nils doctor` surfaces the gap until oi-kit adds one.
+MCP stdio children are contained like every other agent-spawned child (D22): nils applies the same workspace policy in the child's pre-exec hook. Per-server opt-out via `unsandboxed = true` under `[mcp.servers.<name>]`; `nils doctor` lists any opt-outs.
 
 Do not drive the shell from untrusted input.
 
